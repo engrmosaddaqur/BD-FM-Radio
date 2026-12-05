@@ -1,0 +1,11 @@
+{
+	"appId": "com.deshwave.fm",
+	"appName": "SATHIL Radio",
+	"webDir": "www",
+	"server": {
+		"androidScheme": "https"
+	},
+	"android": {
+		"allowMixedContent": true
+	}
+}

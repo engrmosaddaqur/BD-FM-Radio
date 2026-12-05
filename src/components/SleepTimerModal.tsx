@@ -1,0 +1,212 @@
+import { Check, Moon, Smartphone, Sun, Timer, X } from 'lucide-react';
+import { AudioSourceMode, EqPreset } from '../types/radio';
+
+interface SleepTimerModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  sleepMinutesLeft: number | null;
+  onSetSleepTimer: (minutes: number | null) => void;
+  audioMode: AudioSourceMode;
+  onChangeAudioMode: (mode: AudioSourceMode) => void;
+  eqPreset: EqPreset;
+  onChangeEqPreset: (preset: EqPreset) => void;
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
+}
+
+const TIMER_PRESETS = [
+  { label: 'Off', value: null },
+  { label: '15m', value: 15 },
+  { label: '30m', value: 30 },
+  { label: '45m', value: 45 },
+  { label: '60m', value: 60 },
+] as const;
+
+export function SleepTimerModal({
+  isOpen,
+  onClose,
+  sleepMinutesLeft,
+  onSetSleepTimer,
+  audioMode,
+  onChangeAudioMode,
+  eqPreset,
+  onChangeEqPreset,
+  theme,
+  onToggleTheme,
+}: SleepTimerModalProps) {
+  if (!isOpen) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-xs p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="radio-options-title"
+    >
+      <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/10 shadow-2xl overflow-hidden max-h-[88vh] flex flex-col">
+        <div className="sm:hidden pt-3 pb-1">
+          <div className="w-10 h-1 bg-neutral-300 dark:bg-neutral-700 rounded-full mx-auto" />
+        </div>
+
+        <div className="flex items-center justify-between px-6 py-4 border-b border-neutral-200 dark:border-white/10">
+          <div className="flex items-center gap-2.5">
+            <Timer className="w-5 h-5 text-blue-500" aria-hidden="true" />
+            <h2
+              id="radio-options-title"
+              className="text-base font-semibold text-neutral-900 dark:text-white"
+            >
+              Radio Options
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close options"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
+          >
+            <X className="w-5 h-5" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="p-6 space-y-5 overflow-y-auto">
+          {/* Sleep Timer */}
+          <div>
+            <div className="flex items-center justify-between mb-2.5">
+              <span className="text-sm font-medium text-neutral-900 dark:text-white">
+                Sleep Timer
+              </span>
+              <span className="font-mono text-xs tabular-nums text-neutral-500 dark:text-neutral-400">
+                {sleepMinutesLeft !== null ? `${sleepMinutesLeft} min left` : 'Off'}
+              </span>
+            </div>
+            <div className="grid grid-cols-5 gap-2">
+              {TIMER_PRESETS.map((preset) => {
+                const isSelected =
+                  (preset.value === null && sleepMinutesLeft === null) ||
+                  (preset.value !== null && sleepMinutesLeft === preset.value);
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => onSetSleepTimer(preset.value)}
+                    className={`min-h-[44px] rounded-2xl border text-xs font-semibold transition-colors ${
+                      isSelected
+                        ? 'bg-blue-600 border-blue-600 text-white'
+                        : 'bg-neutral-50 dark:bg-black/40 border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-300'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Sound Equalizer */}
+          <div className="pt-4 border-t border-neutral-200 dark:border-white/10">
+            <span className="text-sm font-medium text-neutral-900 dark:text-white block mb-2.5">
+              Equalizer
+            </span>
+            <div className="grid grid-cols-4 gap-2">
+              {(
+                [
+                  { id: 'flat', label: 'Flat' },
+                  { id: 'warm-bass', label: 'Bass' },
+                  { id: 'vocal', label: 'Vocal' },
+                  { id: 'late-night', label: 'Night' },
+                ] as const
+              ).map((eq) => (
+                <button
+                  key={eq.id}
+                  type="button"
+                  onClick={() => onChangeEqPreset(eq.id)}
+                  className={`min-h-[42px] rounded-2xl border text-xs font-medium transition-colors ${
+                    eqPreset === eq.id
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'bg-neutral-50 dark:bg-black/40 border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-300'
+                  }`}
+                >
+                  {eq.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Audio Signal Source */}
+          <div className="pt-4 border-t border-neutral-200 dark:border-white/10">
+            <span className="text-sm font-medium text-neutral-900 dark:text-white block mb-2.5">
+              Signal Source
+            </span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => onChangeAudioMode('auto')}
+                className={`min-h-[44px] px-3 py-2 rounded-2xl text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors ${
+                  audioMode === 'auto'
+                    ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                    : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-400'
+                }`}
+              >
+                {audioMode === 'auto' && <Check className="w-3.5 h-3.5" aria-hidden="true" />}
+                <span>Live BD Streams</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeAudioMode('studio-synth')}
+                className={`min-h-[44px] px-3 py-2 rounded-2xl text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors ${
+                  audioMode === 'studio-synth'
+                    ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                    : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-400'
+                }`}
+              >
+                {audioMode === 'studio-synth' && (
+                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>Offline Ambient</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Theme */}
+          <div className="pt-4 border-t border-neutral-200 dark:border-white/10 flex items-center justify-between gap-4">
+            <span className="text-sm font-medium text-neutral-900 dark:text-white">
+              Appearance
+            </span>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="min-h-[44px] px-4 py-2 rounded-2xl border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-black/40 text-xs font-semibold text-neutral-900 dark:text-white flex items-center gap-2 shrink-0"
+            >
+              {theme === 'dark' ? (
+                <>
+                  <Sun className="w-4 h-4 text-blue-400" aria-hidden="true" />
+                  <span>Light Mode</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="w-4 h-4 text-blue-600" aria-hidden="true" />
+                  <span>Dark Mode</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="pt-3 border-t border-neutral-200 dark:border-white/10 flex items-center gap-2.5 text-xs text-neutral-500 dark:text-neutral-400">
+            <Smartphone className="w-4 h-4 text-blue-500 shrink-0" aria-hidden="true" />
+            <span>SATHIL Radio · com.deshwave.fm</span>
+          </div>
+        </div>
+
+        <div className="px-6 py-4 border-t border-neutral-200 dark:border-white/10 pb-safe">
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-full min-h-[44px] rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

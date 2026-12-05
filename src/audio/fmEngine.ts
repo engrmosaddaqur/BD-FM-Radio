@@ -1,0 +1,779 @@
+import { saveRecording } from '../storage/recordingsDb';
+import { AudioSourceMode, EqPreset, RecordingItem, Station, SynthProfile } from '../types/radio';
+
+type StatusCallback = (status: {
+  isPlaying: boolean;
+  isBuffering: boolean;
+  isStaticOnly: boolean;
+  activeMode: 'live-stream' | 'studio-synth' | 'idle';
+  errorMessage: string | null;
+}) => void;
+
+type RecordingCallback = (recState: {
+  isRecording: boolean;
+  durationSec: number;
+  sizeBytes: number;
+  stationName: string | null;
+  error: string | null;
+}) => void;
+
+class FMAudioEngine {
+  private audioEl: HTMLAudioElement | null = null;
+  private fallbackDirectAudioEl: HTMLAudioElement | null = null;
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private lowShelf: BiquadFilterNode | null = null;
+  private midPeak: BiquadFilterNode | null = null;
+  private highShelf: BiquadFilterNode | null = null;
+  private mediaDest: MediaStreamAudioDestinationNode | null = null;
+  private mediaSourceConnected = false;
+
+  private synthGain: GainNode | null = null;
+  private synthTimer: number | null = null;
+  private droneOscs: OscillatorNode[] = [];
+
+  private staticBedSource: AudioBufferSourceNode | null = null;
+  private staticBedGain: GainNode | null = null;
+
+  private isPlayingState = false;
+  private isBufferingState = false;
+  private isStaticOnlyState = false;
+  private activeMode: 'live-stream' | 'studio-synth' | 'idle' = 'idle';
+  private volume = 0.8;
+  private isMuted = false;
+  private eqPreset: EqPreset = 'flat';
+  private currentStation: Station | null = null;
+  private sourcePreference: AudioSourceMode = 'auto';
+  private listeners = new Set<StatusCallback>();
+  private recListeners = new Set<RecordingCallback>();
+  private playSessionId = 0;
+
+  // Recording state
+  private isRecordingState = false;
+  private recAbortController: AbortController | null = null;
+  private recMediaRecorder: MediaRecorder | null = null;
+  private recChunks: BlobPart[] = [];
+  private recBytes = 0;
+  private recMimeType = 'audio/mpeg';
+  private recStartTime = 0;
+  private recTimerId: number | null = null;
+  private recStation: Station | null = null;
+
+  subscribe(cb: StatusCallback): () => void {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  }
+
+  subscribeRecording(cb: RecordingCallback): () => void {
+    this.recListeners.add(cb);
+    return () => {
+      this.recListeners.delete(cb);
+    };
+  }
+
+  private emit(errorMessage: string | null = null) {
+    const payload = {
+      isPlaying: this.isPlayingState,
+      isBuffering: this.isBufferingState,
+      isStaticOnly: this.isStaticOnlyState,
+      activeMode: this.activeMode,
+      errorMessage,
+    };
+    this.listeners.forEach((cb) => cb(payload));
+  }
+
+  private emitRecording(error: string | null = null) {
+    const elapsed = this.isRecordingState
+      ? Math.max(0, Math.floor((Date.now() - this.recStartTime) / 1000))
+      : 0;
+    const payload = {
+      isRecording: this.isRecordingState,
+      durationSec: elapsed,
+      sizeBytes: this.recBytes,
+      stationName: this.recStation?.name ?? null,
+      error,
+    };
+    this.recListeners.forEach((cb) => cb(payload));
+  }
+
+  private canUseSameOriginProxy(): boolean {
+    const proto = window.location.protocol;
+    return proto === 'http:' || proto === 'https:';
+  }
+
+  private getProxyUrl(stationOrUrl: Station | string): string {
+    if (typeof stationOrUrl === 'string') {
+      const endpoint = stationOrUrl.toLowerCase().includes('.m3u8')
+        ? '/api/tv-audio'
+        : '/api/stream';
+      return `${endpoint}?url=${encodeURIComponent(stationOrUrl)}`;
+    }
+    const endpoint =
+      stationOrUrl.isTvAudio || stationOrUrl.streamUrl.toLowerCase().includes('.m3u8')
+        ? '/api/tv-audio'
+        : '/api/stream';
+    return `${endpoint}?url=${encodeURIComponent(stationOrUrl.streamUrl)}`;
+  }
+
+  private ensureContext(): AudioContext {
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AudioCtx();
+
+      this.lowShelf = this.ctx.createBiquadFilter();
+      this.lowShelf.type = 'lowshelf';
+      this.lowShelf.frequency.value = 180;
+
+      this.midPeak = this.ctx.createBiquadFilter();
+      this.midPeak.type = 'peaking';
+      this.midPeak.frequency.value = 1600;
+      this.midPeak.Q.value = 0.9;
+
+      this.highShelf = this.ctx.createBiquadFilter();
+      this.highShelf.type = 'highshelf';
+      this.highShelf.frequency.value = 5200;
+
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.isMuted ? 0 : this.volume;
+
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 64;
+      this.analyser.smoothingTimeConstant = 0.78;
+
+      this.lowShelf.connect(this.midPeak);
+      this.midPeak.connect(this.highShelf);
+      this.highShelf.connect(this.masterGain);
+      this.masterGain.connect(this.analyser);
+      this.analyser.connect(this.ctx.destination);
+
+      this.applyEqValues(this.eqPreset);
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+    return this.ctx;
+  }
+
+  private applyEqValues(preset: EqPreset) {
+    if (!this.lowShelf || !this.midPeak || !this.highShelf || !this.ctx) return;
+    const t = this.ctx.currentTime;
+    if (preset === 'flat') {
+      this.lowShelf.gain.setTargetAtTime(0, t, 0.03);
+      this.midPeak.gain.setTargetAtTime(0, t, 0.03);
+      this.highShelf.gain.setTargetAtTime(0, t, 0.03);
+    } else if (preset === 'warm-bass') {
+      this.lowShelf.gain.setTargetAtTime(6.5, t, 0.03);
+      this.midPeak.gain.setTargetAtTime(-1.5, t, 0.03);
+      this.highShelf.gain.setTargetAtTime(-1.0, t, 0.03);
+    } else if (preset === 'vocal') {
+      this.lowShelf.gain.setTargetAtTime(-3.0, t, 0.03);
+      this.midPeak.gain.setTargetAtTime(5.5, t, 0.03);
+      this.highShelf.gain.setTargetAtTime(2.5, t, 0.03);
+    } else if (preset === 'late-night') {
+      this.lowShelf.gain.setTargetAtTime(2.5, t, 0.03);
+      this.midPeak.gain.setTargetAtTime(-1.0, t, 0.03);
+      this.highShelf.gain.setTargetAtTime(-5.5, t, 0.03);
+    }
+  }
+
+  setEqPreset(preset: EqPreset) {
+    this.eqPreset = preset;
+    this.applyEqValues(preset);
+  }
+
+  private ensureWebAudioStreamElement(): HTMLAudioElement {
+    if (!this.audioEl) {
+      this.audioEl = new Audio();
+      this.audioEl.preload = 'none';
+      // Same-origin /api/stream supports CORS cleanly so EQ + Analyser work without muting
+      this.audioEl.crossOrigin = 'anonymous';
+
+      this.audioEl.addEventListener('playing', () => {
+        if (!this.isPlayingState || this.isStaticOnlyState) return;
+        this.isBufferingState = false;
+        this.activeMode = 'live-stream';
+        this.emit(null);
+      });
+
+      this.audioEl.addEventListener('waiting', () => {
+        if (this.isPlayingState && !this.isStaticOnlyState && this.activeMode === 'live-stream') {
+          this.isBufferingState = true;
+          this.emit(null);
+        }
+      });
+
+      this.audioEl.addEventListener('canplay', () => {
+        if (this.isPlayingState && !this.isStaticOnlyState && this.activeMode === 'live-stream') {
+          this.isBufferingState = false;
+          this.emit(null);
+        }
+      });
+
+      this.audioEl.addEventListener('error', () => {
+        if (!this.currentStation || !this.isPlayingState || this.isStaticOnlyState) return;
+        // Fallback to direct opaque <audio> element without WebAudio binding
+        void this.playDirectOpaqueFallback(this.currentStation);
+      });
+    }
+
+    if (!this.mediaSourceConnected) {
+      try {
+        const ctx = this.ensureContext();
+        if (this.lowShelf) {
+          const source = ctx.createMediaElementSource(this.audioEl);
+          source.connect(this.lowShelf);
+          this.mediaSourceConnected = true;
+        }
+      } catch {
+        // Ignore if binding fails
+      }
+    }
+
+    return this.audioEl;
+  }
+
+  private ensureDirectOpaqueElement(): HTMLAudioElement {
+    if (!this.fallbackDirectAudioEl) {
+      this.fallbackDirectAudioEl = new Audio();
+      this.fallbackDirectAudioEl.preload = 'none';
+      this.fallbackDirectAudioEl.volume = this.volume;
+      this.fallbackDirectAudioEl.muted = this.isMuted;
+
+      this.fallbackDirectAudioEl.addEventListener('playing', () => {
+        if (!this.isPlayingState || this.isStaticOnlyState) return;
+        this.isBufferingState = false;
+        this.activeMode = 'live-stream';
+        this.emit(null);
+      });
+
+      this.fallbackDirectAudioEl.addEventListener('error', () => {
+        if (!this.currentStation || !this.isPlayingState || this.isStaticOnlyState) return;
+        this.handleStreamFailure();
+      });
+    }
+    return this.fallbackDirectAudioEl;
+  }
+
+  private async playDirectOpaqueFallback(station: Station) {
+    try {
+      const direct = this.ensureDirectOpaqueElement();
+      direct.volume = this.volume;
+      direct.muted = this.isMuted;
+      direct.src = station.streamUrl;
+      direct.load();
+      await direct.play();
+      this.isBufferingState = false;
+      this.emit(null);
+    } catch {
+      this.handleStreamFailure();
+    }
+  }
+
+  private handleStreamFailure() {
+    this.isBufferingState = false;
+    this.isPlayingState = false;
+    this.activeMode = 'idle';
+    this.emit(
+      'This FM station feed is temporarily offline. Try another frequency or switch to Studio Ambient.'
+    );
+  }
+
+  /**
+   * Short realistic FM analog static sweep burst when stepping/scanning frequencies.
+   */
+  playTuningStatic(durationMs = 110) {
+    try {
+      const ctx = this.ensureContext();
+      if (!this.masterGain) return;
+      const bufferSize = Math.floor(ctx.sampleRate * (durationMs / 1000));
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        const envelope = Math.sin((i / bufferSize) * Math.PI);
+        data[i] = (Math.random() * 2 - 1) * 0.13 * envelope;
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+
+      const bandpass = ctx.createBiquadFilter();
+      bandpass.type = 'bandpass';
+      bandpass.frequency.value = 1850;
+      bandpass.Q.value = 1.3;
+
+      noise.connect(bandpass);
+      bandpass.connect(this.masterGain);
+      noise.start();
+    } catch {
+      // Ignore if AudioContext not yet unlocked
+    }
+  }
+
+  /**
+   * Continuous gentle FM static bed when tuned to an empty inter-station frequency.
+   */
+  setInterStationStatic(active: boolean) {
+    if (active === this.isStaticOnlyState && (active ? this.staticBedSource !== null : true)) {
+      return;
+    }
+
+    if (!active) {
+      this.isStaticOnlyState = false;
+      this.stopStaticBed();
+      return;
+    }
+
+    this.isStaticOnlyState = true;
+    this.stopAudioElements();
+    this.stopStudioSynth();
+
+    if (!this.isPlayingState) {
+      this.emit(null);
+      return;
+    }
+
+    try {
+      const ctx = this.ensureContext();
+      if (!this.masterGain) return;
+      this.stopStaticBed();
+
+      const bufferSize = ctx.sampleRate * 2;
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * 0.065;
+      }
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.loop = true;
+
+      const bandpass = ctx.createBiquadFilter();
+      bandpass.type = 'bandpass';
+      bandpass.frequency.value = 1450;
+      bandpass.Q.value = 0.8;
+
+      const gain = ctx.createGain();
+      gain.gain.value = 0.75;
+
+      source.connect(bandpass);
+      bandpass.connect(gain);
+      gain.connect(this.masterGain);
+      source.start();
+
+      this.staticBedSource = source;
+      this.staticBedGain = gain;
+      this.isBufferingState = false;
+      this.emit(null);
+    } catch {
+      // Ignore
+    }
+  }
+
+  private stopStaticBed() {
+    if (this.staticBedSource) {
+      try {
+        this.staticBedSource.stop();
+        this.staticBedSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.staticBedSource = null;
+    }
+    if (this.staticBedGain) {
+      try {
+        this.staticBedGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.staticBedGain = null;
+    }
+  }
+
+  private stopAudioElements() {
+    if (this.audioEl) {
+      this.audioEl.pause();
+      this.audioEl.removeAttribute('src');
+      this.audioEl.load();
+    }
+    if (this.fallbackDirectAudioEl) {
+      this.fallbackDirectAudioEl.pause();
+      this.fallbackDirectAudioEl.removeAttribute('src');
+      this.fallbackDirectAudioEl.load();
+    }
+  }
+
+  private stopStudioSynth() {
+    if (this.synthTimer !== null) {
+      window.clearInterval(this.synthTimer);
+      this.synthTimer = null;
+    }
+    this.droneOscs.forEach((osc) => {
+      try {
+        osc.stop();
+        osc.disconnect();
+      } catch {
+        // Ignore
+      }
+    });
+    this.droneOscs = [];
+    if (this.synthGain) {
+      try {
+        this.synthGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.synthGain = null;
+    }
+  }
+
+  private startStudioSynth(profile: SynthProfile) {
+    this.stopStudioSynth();
+    const ctx = this.ensureContext();
+    if (!this.lowShelf) return;
+
+    const synthGain = ctx.createGain();
+    synthGain.gain.value = 0.42;
+    synthGain.connect(this.lowShelf);
+    this.synthGain = synthGain;
+
+    const scales: Record<SynthProfile, number[]> = {
+      'dhaka-lofi': [220, 261.63, 293.66, 329.63, 392.0, 440],
+      'sylhet-folk': [246.94, 277.18, 329.63, 369.99, 440, 493.88],
+      'harbor-ambient': [196.0, 246.94, 293.66, 369.99, 440],
+      'urban-groove': [261.63, 311.13, 349.23, 392.0, 466.16],
+      'raga-classical': [220, 246.94, 277.18, 329.63, 369.99, 440],
+      'talk-warmth': [174.61, 220, 261.63, 329.63],
+    };
+
+    const notes = scales[profile] || scales['dhaka-lofi'];
+    const rootFreq = notes[0] / 2;
+
+    [rootFreq, rootFreq * 1.5].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const oscGain = ctx.createGain();
+      osc.type = idx === 0 ? 'sine' : 'triangle';
+      osc.frequency.value = freq;
+      oscGain.gain.value = idx === 0 ? 0.14 : 0.06;
+
+      const lpf = ctx.createBiquadFilter();
+      lpf.type = 'lowpass';
+      lpf.frequency.value = 480;
+
+      osc.connect(lpf);
+      lpf.connect(oscGain);
+      oscGain.connect(synthGain);
+      osc.start();
+      this.droneOscs.push(osc);
+    });
+
+    const playNote = () => {
+      if (!this.ctx || !this.synthGain || !this.isPlayingState) return;
+      const now = this.ctx.currentTime;
+      const freq = notes[Math.floor(Math.random() * notes.length)];
+      const osc = this.ctx.createOscillator();
+      const noteGain = this.ctx.createGain();
+
+      osc.type = profile === 'sylhet-folk' ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+
+      const attack = profile === 'harbor-ambient' ? 0.45 : 0.04;
+      const decay = profile === 'sylhet-folk' ? 1.4 : 1.9;
+
+      noteGain.gain.setValueAtTime(0.001, now);
+      noteGain.gain.linearRampToValueAtTime(0.18, now + attack);
+      noteGain.gain.exponentialRampToValueAtTime(0.001, now + attack + decay);
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = profile === 'urban-groove' ? 1400 : 950;
+
+      osc.connect(filter);
+      filter.connect(noteGain);
+      noteGain.connect(this.synthGain);
+
+      osc.start(now);
+      osc.stop(now + attack + decay + 0.05);
+    };
+
+    playNote();
+    const intervalMs = profile === 'harbor-ambient' ? 1600 : profile === 'urban-groove' ? 680 : 1050;
+    this.synthTimer = window.setInterval(playNote, intervalMs);
+
+    this.isBufferingState = false;
+    this.isPlayingState = true;
+    this.activeMode = 'studio-synth';
+    this.emit(null);
+  }
+
+  async playStation(station: Station, modeOverride?: AudioSourceMode) {
+    const sessionId = ++this.playSessionId;
+    const mode = modeOverride ?? this.sourcePreference;
+    this.currentStation = station;
+    this.isStaticOnlyState = false;
+    this.stopStaticBed();
+    this.stopStudioSynth();
+    this.stopAudioElements();
+
+    this.isPlayingState = true;
+    this.updateMediaSession(station);
+
+    if (mode === 'studio-synth' || !station.streamUrl) {
+      this.startStudioSynth(station.synthProfile);
+      return;
+    }
+
+    this.isBufferingState = true;
+    this.activeMode = 'live-stream';
+    this.emit(null);
+
+    if (this.canUseSameOriginProxy()) {
+      // Same-origin /api/stream lets Web Audio EQ + AnalyserNode run cleanly without CORS muting
+      const audio = this.ensureWebAudioStreamElement();
+      audio.src = this.getProxyUrl(station);
+      audio.load();
+      try {
+        await audio.play();
+        if (sessionId !== this.playSessionId) return;
+        this.isBufferingState = false;
+        this.emit(null);
+      } catch {
+        if (sessionId !== this.playSessionId) return;
+        await this.playDirectOpaqueFallback(station);
+      }
+    } else {
+      await this.playDirectOpaqueFallback(station);
+    }
+  }
+
+  pause() {
+    this.playSessionId++;
+    this.isPlayingState = false;
+    this.isBufferingState = false;
+    this.isStaticOnlyState = false;
+    this.stopStaticBed();
+    this.stopAudioElements();
+    this.stopStudioSynth();
+    this.activeMode = 'idle';
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+    this.emit(null);
+  }
+
+  setVolume(val: number) {
+    this.volume = Math.max(0, Math.min(1, val));
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(
+        this.isMuted ? 0 : this.volume,
+        this.ctx.currentTime,
+        0.02
+      );
+    }
+    if (this.fallbackDirectAudioEl) {
+      this.fallbackDirectAudioEl.volume = this.volume;
+      this.fallbackDirectAudioEl.muted = this.isMuted;
+    }
+  }
+
+  setMuted(muted: boolean) {
+    this.isMuted = muted;
+    this.setVolume(this.volume);
+  }
+
+  setSourcePreference(mode: AudioSourceMode) {
+    this.sourcePreference = mode;
+    if (this.isPlayingState && this.currentStation) {
+      void this.playStation(this.currentStation, mode);
+    }
+  }
+
+  getFrequencyData(target: Uint8Array<ArrayBuffer>): boolean {
+    if (!this.analyser || !this.isPlayingState) return false;
+    this.analyser.getByteFrequencyData(target);
+    return true;
+  }
+
+  // ==================== REAL BROADCAST RECORDER ====================
+
+  async startRecording(station: Station): Promise<void> {
+    if (this.isRecordingState) return;
+
+    this.recStation = station;
+    this.recChunks = [];
+    this.recBytes = 0;
+    this.recStartTime = Date.now();
+    this.isRecordingState = true;
+    this.emitRecording(null);
+
+    this.recTimerId = window.setInterval(() => {
+      this.emitRecording(null);
+    }, 500);
+
+    // If playing Studio Ambient synth, record from Web Audio MediaStreamDestination
+    if (this.sourcePreference === 'studio-synth' || this.activeMode === 'studio-synth') {
+      try {
+        const ctx = this.ensureContext();
+        if (!this.masterGain) throw new Error('Audio context unavailable');
+        if (!this.mediaDest) {
+          this.mediaDest = ctx.createMediaStreamDestination();
+          this.masterGain.connect(this.mediaDest);
+        }
+        const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : 'audio/webm';
+        this.recMimeType = mime;
+        const recorder = new MediaRecorder(this.mediaDest.stream, { mimeType: mime });
+        this.recMediaRecorder = recorder;
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            this.recChunks.push(ev.data);
+            this.recBytes += ev.data.size;
+            this.emitRecording(null);
+          }
+        };
+        recorder.start(500);
+        return;
+      } catch {
+        this.cleanupRecordingTimers();
+        this.isRecordingState = false;
+        this.emitRecording('Browser could not start studio audio recording.');
+        return;
+      }
+    }
+
+    // Live FM stream recording via same-origin /api/stream byte capture
+    const abortCtrl = new AbortController();
+    this.recAbortController = abortCtrl;
+
+    const recordUrl = this.canUseSameOriginProxy()
+      ? this.getProxyUrl(station)
+      : station.streamUrl;
+
+    try {
+      const resp = await fetch(recordUrl, { signal: abortCtrl.signal });
+      if (!resp.ok || !resp.body) {
+        throw new Error('Stream unavailable for recording');
+      }
+      const headerType = resp.headers.get('content-type');
+      this.recMimeType = headerType && headerType.includes('audio/') ? headerType : 'audio/mpeg';
+
+      const reader = resp.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length > 0) {
+          this.recChunks.push(new Uint8Array(value));
+          this.recBytes += value.length;
+        }
+      }
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        this.cleanupRecordingTimers();
+        this.isRecordingState = false;
+        this.emitRecording('Live stream recording interrupted.');
+      }
+    }
+  }
+
+  async stopRecording(): Promise<RecordingItem | null> {
+    if (!this.isRecordingState || !this.recStation) return null;
+
+    const station = this.recStation;
+    const durationSec = Math.max(1, Math.round((Date.now() - this.recStartTime) / 1000));
+
+    if (this.recMediaRecorder && this.recMediaRecorder.state !== 'inactive') {
+      await new Promise<void>((resolve) => {
+        if (!this.recMediaRecorder) {
+          resolve();
+          return;
+        }
+        this.recMediaRecorder.onstop = () => resolve();
+        this.recMediaRecorder.stop();
+      });
+      this.recMediaRecorder = null;
+    }
+
+    if (this.recAbortController) {
+      this.recAbortController.abort();
+      this.recAbortController = null;
+    }
+
+    this.cleanupRecordingTimers();
+    this.isRecordingState = false;
+
+    const blob = new Blob(this.recChunks, { type: this.recMimeType });
+    this.recChunks = [];
+
+    if (blob.size === 0) {
+      this.emitRecording('No audio bytes captured yet — let the broadcast stream for a moment.');
+      return null;
+    }
+
+    const item: RecordingItem = {
+      id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      stationId: station.id,
+      stationName: station.name,
+      frequency: station.frequency,
+      showTitle: station.currentShow,
+      createdAt: Date.now(),
+      durationSec,
+      sizeBytes: blob.size,
+      mimeType: this.recMimeType,
+      blob,
+    };
+
+    try {
+      await saveRecording(item);
+    } catch {
+      // Even if IndexedDB quota is tight, return item for current session playback/download
+    }
+
+    this.emitRecording(null);
+    return item;
+  }
+
+  private cleanupRecordingTimers() {
+    if (this.recTimerId !== null) {
+      window.clearInterval(this.recTimerId);
+      this.recTimerId = null;
+    }
+  }
+
+  registerMediaSessionHandlers(handlers: {
+    onPlay: () => void;
+    onPause: () => void;
+    onPrev: () => void;
+    onNext: () => void;
+  }) {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.setActionHandler('play', handlers.onPlay);
+    navigator.mediaSession.setActionHandler('pause', handlers.onPause);
+    navigator.mediaSession.setActionHandler('previoustrack', handlers.onPrev);
+    navigator.mediaSession.setActionHandler('nexttrack', handlers.onNext);
+  }
+
+  private updateMediaSession(station: Station) {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: `${station.name} (${station.frequency} MHz)`,
+      artist: station.currentShow,
+      album: `${station.city} · SATHIL Radio`,
+      artwork: [
+        {
+          src: station.artworkUrl,
+          sizes: '512x512',
+          type: 'image/jpeg',
+        },
+      ],
+    });
+    navigator.mediaSession.playbackState = 'playing';
+  }
+}
+
+export const fmEngine = new FMAudioEngine();
