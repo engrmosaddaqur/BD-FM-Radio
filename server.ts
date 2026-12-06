@@ -64,10 +64,14 @@ function pipeHlsAudioOnly(targetUrl: string, req: express.Request, res: express.
     '-i',
     targetUrl,
     '-vn',
+    '-ac',
+    '2',
+    '-af',
+    'highpass=f=45,acompressor=threshold=-20dB:ratio=3:attack=5:release=80:makeup=3,alimiter=limit=0.95',
     '-c:a',
     'libmp3lame',
     '-b:a',
-    '96k',
+    '192k',
     '-ar',
     '44100',
     '-f',
@@ -180,7 +184,7 @@ async function startServer() {
       const upstream = await fetch(target.toString(), {
         signal: controller.signal,
         headers: {
-          'User-Agent': 'SATHILRadio/1.0',
+          'User-Agent': 'BDFMRadio/1.0',
           Accept: 'audio/*, */*',
         },
         redirect: 'follow',
@@ -237,7 +241,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SATHIL Radio server listening on http://0.0.0.0:${PORT}`);
+    console.log(`BD FM Radio server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

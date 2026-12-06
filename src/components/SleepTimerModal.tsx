@@ -1,4 +1,4 @@
-import { Check, Moon, Smartphone, Sun, Timer, X } from 'lucide-react';
+import { Check, Moon, Smartphone, Sun, Timer, X, Zap } from 'lucide-react';
 import { AudioSourceMode, EqPreset } from '../types/radio';
 
 interface SleepTimerModalProps {
@@ -10,6 +10,8 @@ interface SleepTimerModalProps {
   onChangeAudioMode: (mode: AudioSourceMode) => void;
   eqPreset: EqPreset;
   onChangeEqPreset: (preset: EqPreset) => void;
+  loudnessBoost: boolean;
+  onToggleLoudnessBoost: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
 }
@@ -31,6 +33,8 @@ export function SleepTimerModal({
   onChangeAudioMode,
   eqPreset,
   onChangeEqPreset,
+  loudnessBoost,
+  onToggleLoudnessBoost,
   theme,
   onToggleTheme,
 }: SleepTimerModalProps) {
@@ -43,26 +47,26 @@ export function SleepTimerModal({
       aria-modal="true"
       aria-labelledby="radio-options-title"
     >
-      <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/10 shadow-2xl overflow-hidden max-h-[88vh] flex flex-col">
+      <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden max-h-[88vh] flex flex-col">
         <div className="sm:hidden pt-3 pb-1">
-          <div className="w-10 h-1 bg-neutral-300 dark:bg-neutral-700 rounded-full mx-auto" />
+          <div className="w-10 h-1 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto" />
         </div>
 
-        <div className="flex items-center justify-between px-6 py-4 border-b border-neutral-200 dark:border-white/10">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-white/10">
           <div className="flex items-center gap-2.5">
-            <Timer className="w-5 h-5 text-blue-500" aria-hidden="true" />
+            <Timer className="w-5 h-5 text-emerald-500" aria-hidden="true" />
             <h2
               id="radio-options-title"
-              className="text-base font-semibold text-neutral-900 dark:text-white"
+              className="text-base font-semibold text-slate-900 dark:text-white"
             >
-              Radio Options
+              BD FM Radio Settings
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close options"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
+            aria-label="Close settings"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
           >
             <X className="w-5 h-5" aria-hidden="true" />
           </button>
@@ -72,10 +76,10 @@ export function SleepTimerModal({
           {/* Sleep Timer */}
           <div>
             <div className="flex items-center justify-between mb-2.5">
-              <span className="text-sm font-medium text-neutral-900 dark:text-white">
+              <span className="text-sm font-medium text-slate-900 dark:text-white">
                 Sleep Timer
               </span>
-              <span className="font-mono text-xs tabular-nums text-neutral-500 dark:text-neutral-400">
+              <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
                 {sleepMinutesLeft !== null ? `${sleepMinutesLeft} min left` : 'Off'}
               </span>
             </div>
@@ -91,8 +95,8 @@ export function SleepTimerModal({
                     onClick={() => onSetSleepTimer(preset.value)}
                     className={`min-h-[44px] rounded-2xl border text-xs font-semibold transition-colors ${
                       isSelected
-                        ? 'bg-blue-600 border-blue-600 text-white'
-                        : 'bg-neutral-50 dark:bg-black/40 border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-300'
+                        ? 'bg-emerald-500 border-emerald-500 text-white'
+                        : 'bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300'
                     }`}
                   >
                     {preset.label}
@@ -102,9 +106,34 @@ export function SleepTimerModal({
             </div>
           </div>
 
+          {/* Sound Quality & Loudness Boost */}
+          <div className="pt-4 border-t border-slate-200 dark:border-white/10 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <span className="text-sm font-medium text-slate-900 dark:text-white block">
+                Loudness Boost
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                HD mastering with +8 dB safe limiter
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleLoudnessBoost}
+              aria-pressed={loudnessBoost}
+              className={`min-h-[44px] px-4 py-2 rounded-2xl border text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap ${
+                loudnessBoost
+                  ? 'bg-emerald-500 border-emerald-500 text-white'
+                  : 'bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <Zap className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{loudnessBoost ? 'HD Boost On' : 'Standard'}</span>
+            </button>
+          </div>
+
           {/* Sound Equalizer */}
-          <div className="pt-4 border-t border-neutral-200 dark:border-white/10">
-            <span className="text-sm font-medium text-neutral-900 dark:text-white block mb-2.5">
+          <div className="pt-4 border-t border-slate-200 dark:border-white/10">
+            <span className="text-sm font-medium text-slate-900 dark:text-white block mb-2.5">
               Equalizer
             </span>
             <div className="grid grid-cols-4 gap-2">
@@ -122,8 +151,8 @@ export function SleepTimerModal({
                   onClick={() => onChangeEqPreset(eq.id)}
                   className={`min-h-[42px] rounded-2xl border text-xs font-medium transition-colors ${
                     eqPreset === eq.id
-                      ? 'bg-blue-600 border-blue-600 text-white'
-                      : 'bg-neutral-50 dark:bg-black/40 border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-300'
+                      ? 'bg-emerald-500 border-emerald-500 text-white'
+                      : 'bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300'
                   }`}
                 >
                   {eq.label}
@@ -133,8 +162,8 @@ export function SleepTimerModal({
           </div>
 
           {/* Audio Signal Source */}
-          <div className="pt-4 border-t border-neutral-200 dark:border-white/10">
-            <span className="text-sm font-medium text-neutral-900 dark:text-white block mb-2.5">
+          <div className="pt-4 border-t border-slate-200 dark:border-white/10">
+            <span className="text-sm font-medium text-slate-900 dark:text-white block mb-2.5">
               Signal Source
             </span>
             <div className="grid grid-cols-2 gap-2">
@@ -143,8 +172,8 @@ export function SleepTimerModal({
                 onClick={() => onChangeAudioMode('auto')}
                 className={`min-h-[44px] px-3 py-2 rounded-2xl text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors ${
                   audioMode === 'auto'
-                    ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                    : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-400'
+                    ? 'border-emerald-500 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400'
                 }`}
               >
                 {audioMode === 'auto' && <Check className="w-3.5 h-3.5" aria-hidden="true" />}
@@ -155,8 +184,8 @@ export function SleepTimerModal({
                 onClick={() => onChangeAudioMode('studio-synth')}
                 className={`min-h-[44px] px-3 py-2 rounded-2xl text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors ${
                   audioMode === 'studio-synth'
-                    ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                    : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-400'
+                    ? 'border-emerald-500 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400'
                 }`}
               >
                 {audioMode === 'studio-synth' && (
@@ -168,40 +197,40 @@ export function SleepTimerModal({
           </div>
 
           {/* Theme */}
-          <div className="pt-4 border-t border-neutral-200 dark:border-white/10 flex items-center justify-between gap-4">
-            <span className="text-sm font-medium text-neutral-900 dark:text-white">
+          <div className="pt-4 border-t border-slate-200 dark:border-white/10 flex items-center justify-between gap-4">
+            <span className="text-sm font-medium text-slate-900 dark:text-white">
               Appearance
             </span>
             <button
               type="button"
               onClick={onToggleTheme}
-              className="min-h-[44px] px-4 py-2 rounded-2xl border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-black/40 text-xs font-semibold text-neutral-900 dark:text-white flex items-center gap-2 shrink-0"
+              className="min-h-[44px] px-4 py-2 rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-2 shrink-0"
             >
               {theme === 'dark' ? (
                 <>
-                  <Sun className="w-4 h-4 text-blue-400" aria-hidden="true" />
+                  <Sun className="w-4 h-4 text-emerald-400" aria-hidden="true" />
                   <span>Light Mode</span>
                 </>
               ) : (
                 <>
-                  <Moon className="w-4 h-4 text-blue-600" aria-hidden="true" />
+                  <Moon className="w-4 h-4 text-emerald-600" aria-hidden="true" />
                   <span>Dark Mode</span>
                 </>
               )}
             </button>
           </div>
 
-          <div className="pt-3 border-t border-neutral-200 dark:border-white/10 flex items-center gap-2.5 text-xs text-neutral-500 dark:text-neutral-400">
-            <Smartphone className="w-4 h-4 text-blue-500 shrink-0" aria-hidden="true" />
-            <span>SATHIL Radio · com.deshwave.fm</span>
+          <div className="pt-3 border-t border-slate-200 dark:border-white/10 flex items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">
+            <Smartphone className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+            <span>BD FM Radio · Bangladesh Live FM &amp; TV Audio</span>
           </div>
         </div>
 
-        <div className="px-6 py-4 border-t border-neutral-200 dark:border-white/10 pb-safe">
+        <div className="px-6 py-4 border-t border-slate-200 dark:border-white/10 pb-safe">
           <button
             type="button"
             onClick={onClose}
-            className="w-full min-h-[44px] rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors"
+            className="w-full min-h-[44px] rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-white text-sm font-semibold transition-colors"
           >
             Done
           </button>

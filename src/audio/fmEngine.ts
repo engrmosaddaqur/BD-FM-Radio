@@ -21,7 +21,11 @@ class FMAudioEngine {
   private audioEl: HTMLAudioElement | null = null;
   private fallbackDirectAudioEl: HTMLAudioElement | null = null;
   private ctx: AudioContext | null = null;
+  private highpassFilter: BiquadFilterNode | null = null;
+  private preampGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
   private analyser: AnalyserNode | null = null;
   private lowShelf: BiquadFilterNode | null = null;
   private midPeak: BiquadFilterNode | null = null;
@@ -40,8 +44,9 @@ class FMAudioEngine {
   private isBufferingState = false;
   private isStaticOnlyState = false;
   private activeMode: 'live-stream' | 'studio-synth' | 'idle' = 'idle';
-  private volume = 0.8;
+  private volume = 0.95;
   private isMuted = false;
+  private loudnessBoost = true;
   private eqPreset: EqPreset = 'flat';
   private currentStation: Station | null = null;
   private sourcePreference: AudioSourceMode = 'auto';
@@ -99,7 +104,14 @@ class FMAudioEngine {
     this.recListeners.forEach((cb) => cb(payload));
   }
 
+  private isCapacitorNative(): boolean {
+    const win = window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } };
+    if (win.Capacitor?.isNativePlatform?.()) return true;
+    return window.location.hostname === 'localhost' && !window.location.port;
+  }
+
   private canUseSameOriginProxy(): boolean {
+    if (this.isCapacitorNative()) return false;
     const proto = window.location.protocol;
     return proto === 'http:' || proto === 'https:';
   }
@@ -125,29 +137,60 @@ class FMAudioEngine {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
 
+      // Remove sub-42Hz rumble so speakers deliver cleaner, louder punch
+      this.highpassFilter = this.ctx.createBiquadFilter();
+      this.highpassFilter.type = 'highpass';
+      this.highpassFilter.frequency.value = 42;
+      this.highpassFilter.Q.value = 0.7;
+
+      // Clean makeup preamp for Broadcast Loudness Boost
+      this.preampGain = this.ctx.createGain();
+      this.preampGain.gain.value = this.loudnessBoost ? 2.4 : 1.0;
+
+      // 3-band musical EQ
       this.lowShelf = this.ctx.createBiquadFilter();
       this.lowShelf.type = 'lowshelf';
-      this.lowShelf.frequency.value = 180;
+      this.lowShelf.frequency.value = 140;
 
       this.midPeak = this.ctx.createBiquadFilter();
       this.midPeak.type = 'peaking';
-      this.midPeak.frequency.value = 1600;
-      this.midPeak.Q.value = 0.9;
+      this.midPeak.frequency.value = 2100;
+      this.midPeak.Q.value = 0.85;
 
       this.highShelf = this.ctx.createBiquadFilter();
       this.highShelf.type = 'highshelf';
-      this.highShelf.frequency.value = 5200;
+      this.highShelf.frequency.value = 6500;
+
+      // Broadcast dynamics compressor to level up quiet voices & music
+      this.compressor = this.ctx.createDynamicsCompressor();
+      this.compressor.threshold.value = -18;
+      this.compressor.knee.value = 12;
+      this.compressor.ratio.value = 4.5;
+      this.compressor.attack.value = 0.004;
+      this.compressor.release.value = 0.14;
+
+      // Brickwall safety peak limiter so high loudness never clips/distorts
+      this.limiter = this.ctx.createDynamicsCompressor();
+      this.limiter.threshold.value = -1.2;
+      this.limiter.knee.value = 0;
+      this.limiter.ratio.value = 20;
+      this.limiter.attack.value = 0.001;
+      this.limiter.release.value = 0.05;
 
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.isMuted ? 0 : this.volume;
+      this.masterGain.gain.value = this.isMuted ? 0 : this.computeOutputGain();
 
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 64;
       this.analyser.smoothingTimeConstant = 0.78;
 
+      this.highpassFilter.connect(this.preampGain);
+      this.preampGain.connect(this.lowShelf);
       this.lowShelf.connect(this.midPeak);
       this.midPeak.connect(this.highShelf);
-      this.highShelf.connect(this.masterGain);
+      this.highShelf.connect(this.compressor);
+      this.compressor.connect(this.limiter);
+      this.limiter.connect(this.masterGain);
       this.masterGain.connect(this.analyser);
       this.analyser.connect(this.ctx.destination);
 
@@ -159,31 +202,50 @@ class FMAudioEngine {
     return this.ctx;
   }
 
+  private computeOutputGain(): number {
+    // Allow up to 1.35x output gain protected by the brickwall limiter when boost is on
+    const ceiling = this.loudnessBoost ? 1.35 : 1.0;
+    return this.volume * ceiling;
+  }
+
   private applyEqValues(preset: EqPreset) {
     if (!this.lowShelf || !this.midPeak || !this.highShelf || !this.ctx) return;
     const t = this.ctx.currentTime;
     if (preset === 'flat') {
-      this.lowShelf.gain.setTargetAtTime(0, t, 0.03);
-      this.midPeak.gain.setTargetAtTime(0, t, 0.03);
-      this.highShelf.gain.setTargetAtTime(0, t, 0.03);
+      // HD Broadcast Clarity default
+      this.lowShelf.gain.setTargetAtTime(1.5, t, 0.03);
+      this.midPeak.gain.setTargetAtTime(1.5, t, 0.03);
+      this.highShelf.gain.setTargetAtTime(2.0, t, 0.03);
     } else if (preset === 'warm-bass') {
-      this.lowShelf.gain.setTargetAtTime(6.5, t, 0.03);
-      this.midPeak.gain.setTargetAtTime(-1.5, t, 0.03);
-      this.highShelf.gain.setTargetAtTime(-1.0, t, 0.03);
+      this.lowShelf.gain.setTargetAtTime(7.0, t, 0.03);
+      this.midPeak.gain.setTargetAtTime(-1.0, t, 0.03);
+      this.highShelf.gain.setTargetAtTime(0.5, t, 0.03);
     } else if (preset === 'vocal') {
-      this.lowShelf.gain.setTargetAtTime(-3.0, t, 0.03);
-      this.midPeak.gain.setTargetAtTime(5.5, t, 0.03);
-      this.highShelf.gain.setTargetAtTime(2.5, t, 0.03);
+      this.lowShelf.gain.setTargetAtTime(-2.0, t, 0.03);
+      this.midPeak.gain.setTargetAtTime(6.0, t, 0.03);
+      this.highShelf.gain.setTargetAtTime(3.0, t, 0.03);
     } else if (preset === 'late-night') {
       this.lowShelf.gain.setTargetAtTime(2.5, t, 0.03);
       this.midPeak.gain.setTargetAtTime(-1.0, t, 0.03);
-      this.highShelf.gain.setTargetAtTime(-5.5, t, 0.03);
+      this.highShelf.gain.setTargetAtTime(-4.0, t, 0.03);
     }
   }
 
   setEqPreset(preset: EqPreset) {
     this.eqPreset = preset;
     this.applyEqValues(preset);
+  }
+
+  setLoudnessBoost(enabled: boolean) {
+    this.loudnessBoost = enabled;
+    if (this.preampGain && this.ctx) {
+      this.preampGain.gain.setTargetAtTime(enabled ? 2.4 : 1.0, this.ctx.currentTime, 0.03);
+    }
+    this.setVolume(this.volume);
+  }
+
+  getLoudnessBoost(): boolean {
+    return this.loudnessBoost;
   }
 
   private ensureWebAudioStreamElement(): HTMLAudioElement {
@@ -224,9 +286,10 @@ class FMAudioEngine {
     if (!this.mediaSourceConnected) {
       try {
         const ctx = this.ensureContext();
-        if (this.lowShelf) {
+        const entryNode = this.highpassFilter ?? this.lowShelf;
+        if (entryNode) {
           const source = ctx.createMediaElementSource(this.audioEl);
-          source.connect(this.lowShelf);
+          source.connect(entryNode);
           this.mediaSourceConnected = true;
         }
       } catch {
@@ -434,11 +497,12 @@ class FMAudioEngine {
   private startStudioSynth(profile: SynthProfile) {
     this.stopStudioSynth();
     const ctx = this.ensureContext();
-    if (!this.lowShelf) return;
+    const entryNode = this.highpassFilter ?? this.lowShelf;
+    if (!entryNode) return;
 
     const synthGain = ctx.createGain();
-    synthGain.gain.value = 0.42;
-    synthGain.connect(this.lowShelf);
+    synthGain.gain.value = 0.52;
+    synthGain.connect(entryNode);
     this.synthGain = synthGain;
 
     const scales: Record<SynthProfile, number[]> = {
@@ -532,7 +596,7 @@ class FMAudioEngine {
     this.emit(null);
 
     if (this.canUseSameOriginProxy()) {
-      // Same-origin /api/stream lets Web Audio EQ + AnalyserNode run cleanly without CORS muting
+      // Same-origin /api/stream lets Web Audio EQ + Compressor + Loudness Boost run cleanly without CORS muting
       const audio = this.ensureWebAudioStreamElement();
       audio.src = this.getProxyUrl(station);
       audio.load();
@@ -546,7 +610,19 @@ class FMAudioEngine {
         await this.playDirectOpaqueFallback(station);
       }
     } else {
-      await this.playDirectOpaqueFallback(station);
+      // On native APK, try CORS Web Audio mastering first, then fall back to opaque native playback
+      const audio = this.ensureWebAudioStreamElement();
+      audio.src = station.streamUrl;
+      audio.load();
+      try {
+        await audio.play();
+        if (sessionId !== this.playSessionId) return;
+        this.isBufferingState = false;
+        this.emit(null);
+      } catch {
+        if (sessionId !== this.playSessionId) return;
+        await this.playDirectOpaqueFallback(station);
+      }
     }
   }
 
@@ -569,7 +645,7 @@ class FMAudioEngine {
     this.volume = Math.max(0, Math.min(1, val));
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(
-        this.isMuted ? 0 : this.volume,
+        this.isMuted ? 0 : this.computeOutputGain(),
         this.ctx.currentTime,
         0.02
       );
@@ -763,7 +839,7 @@ class FMAudioEngine {
     navigator.mediaSession.metadata = new MediaMetadata({
       title: `${station.name} (${station.frequency} MHz)`,
       artist: station.currentShow,
-      album: `${station.city} · SATHIL Radio`,
+      album: `${station.city} · BD FM Radio`,
       artwork: [
         {
           src: station.artworkUrl,

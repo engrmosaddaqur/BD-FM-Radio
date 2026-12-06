@@ -1,9 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MoreVertical, RefreshCw, Search, Star } from 'lucide-react';
+import {
+  ChevronRight,
+  Compass,
+  Headphones,
+  Heart,
+  Home,
+  Radio,
+  RefreshCw,
+  Search,
+  Settings,
+  Tv,
+} from 'lucide-react';
 import { fmEngine } from './audio/fmEngine';
 import { FMDialTuner } from './components/FMDialTuner';
 import { RecordingsView } from './components/RecordingsView';
 import { SleepTimerModal } from './components/SleepTimerModal';
+import { SpectrumVisualizer } from './components/SpectrumVisualizer';
 import { StationRow } from './components/StationRow';
 import { STATIONS } from './data/stations';
 import { deleteRecording, getAllRecordings } from './storage/recordingsDb';
@@ -21,8 +33,10 @@ const DEFAULT_FAVORITES = [
   'tv-gtv-906',
 ];
 
-type SimpleTab = 'favorites' | 'stations' | 'recordings';
-type ChannelFilter = 'All' | 'FM Radio' | 'BD TV Audio';
+type MainTab = 'home' | 'explore' | 'favorites';
+type BroadcastMode = 'fm' | 'tv';
+type CityFilter = 'All Bangladesh' | 'Dhaka' | 'Chattogram';
+type FavoritesSubTab = 'channels' | 'recordings';
 
 interface RadioBrowserStation {
   stationuuid: string;
@@ -41,6 +55,16 @@ function formatTimer(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function shortenTvLabel(name: string): string {
+  return name
+    .replace(/\s+Audio$/i, '')
+    .replace(/\s+BD$/i, '')
+    .replace(/^BTV\s+National/i, 'BTV')
+    .replace(/^NTV\s+Bangladesh/i, 'NTV')
+    .replace(/^Ekushey\s+TV\s+\(ETV\)/i, 'Ekushey TV')
+    .trim();
+}
+
 export default function App() {
   const [stations, setStations] = useState<Station[]>(STATIONS);
   const [activeStation, setActiveStation] = useState<Station>(STATIONS[0]);
@@ -50,11 +74,14 @@ export default function App() {
   const [isStaticOnly, setIsStaticOnly] = useState(false);
   const [audioPreference, setAudioPreference] = useState<AudioSourceMode>('auto');
   const [eqPreset, setEqPreset] = useState<EqPreset>('flat');
-  const [volume, setVolume] = useState(80);
+  const [volume, setVolume] = useState(95);
   const [isMuted, setIsMuted] = useState(false);
+  const [loudnessBoost, setLoudnessBoost] = useState<boolean>(() => fmEngine.getLoudnessBoost());
 
-  const [activeTab, setActiveTab] = useState<SimpleTab>('stations');
-  const [channelFilter, setChannelFilter] = useState<ChannelFilter>('All');
+  const [activeTab, setActiveTab] = useState<MainTab>('home');
+  const [broadcastMode, setBroadcastMode] = useState<BroadcastMode>('fm');
+  const [cityFilter, setCityFilter] = useState<CityFilter>('All Bangladesh');
+  const [favoritesSubTab, setFavoritesSubTab] = useState<FavoritesSubTab>('channels');
   const [searchQuery, setSearchQuery] = useState('');
 
   const [favorites, setFavorites] = useState<string[]>(() => {
@@ -80,7 +107,7 @@ export default function App() {
     }
   });
 
-  const [isOptionsOpen, setIsOptionsOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [sleepMinutesLeft, setSleepMinutesLeft] = useState<number | null>(null);
   const [directoryLoading, setDirectoryLoading] = useState(false);
   const [directoryNotice, setDirectoryNotice] = useState<string | null>(null);
@@ -157,17 +184,29 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [sleepMinutesLeft]);
 
-  const handleSelectStation = useCallback(
-    (station: Station, shouldAutoPlay = true) => {
-      fmEngine.playTuningStatic(95);
-      setActiveStation(station);
-      setDialFreq(station.freqValue);
-      setIsStaticOnly(false);
-      if (shouldAutoPlay || isPlayingRef.current) {
-        void fmEngine.playStation(station);
+  const handleSelectStation = useCallback((station: Station, shouldAutoPlay = true) => {
+    fmEngine.playTuningStatic(95);
+    setActiveStation(station);
+    setDialFreq(station.freqValue);
+    setIsStaticOnly(false);
+    if (shouldAutoPlay || isPlayingRef.current) {
+      void fmEngine.playStation(station);
+    }
+  }, []);
+
+  const handleToggleStation = useCallback(
+    (station: Station) => {
+      if (station.id === activeStationRef.current.id && !isStaticOnly) {
+        if (isPlayingRef.current) {
+          fmEngine.pause();
+        } else {
+          void fmEngine.playStation(station);
+        }
+      } else {
+        handleSelectStation(station, true);
       }
     },
-    []
+    [handleSelectStation, isStaticOnly]
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -268,6 +307,14 @@ export default function App() {
     fmEngine.setMuted(nextMuted);
   };
 
+  const handleToggleLoudnessBoost = () => {
+    setLoudnessBoost((prev) => {
+      const next = !prev;
+      fmEngine.setLoudnessBoost(next);
+      return next;
+    });
+  };
+
   const handleToggleFavorite = (stationId: string) => {
     setFavorites((prev) =>
       prev.includes(stationId) ? prev.filter((id) => id !== stationId) : [...prev, stationId]
@@ -298,7 +345,7 @@ export default function App() {
       );
 
       if (validStreams.length === 0) {
-        setDirectoryNotice('No extra Bangladesh radio streams returned right now.');
+        setDirectoryNotice('No additional Bangladesh radio streams returned right now.');
         return;
       }
 
@@ -331,360 +378,569 @@ export default function App() {
       });
       setDirectoryNotice(`Added ${mapped.length} live BD radio streams.`);
     } catch {
-      setDirectoryNotice('Built-in Bangladesh radio and TV channels are ready.');
+      setDirectoryNotice('Built-in Bangladesh radio & TV feeds remain ready.');
     } finally {
       setDirectoryLoading(false);
     }
   };
 
-  const filteredStations = useMemo(() => {
+  const matchesCity = useCallback(
+    (s: Station) => {
+      if (cityFilter === 'All Bangladesh') return true;
+      if (cityFilter === 'Dhaka') return s.city.toLowerCase().includes('dhaka');
+      return s.city.toLowerCase().includes('chattogram') || s.city.toLowerCase().includes('chittagong');
+    },
+    [cityFilter]
+  );
+
+  const primaryListStations = useMemo(() => {
+    const modeFiltered = stations.filter((s) =>
+      broadcastMode === 'tv' ? Boolean(s.isTvAudio) : !s.isTvAudio
+    );
+    const cityFiltered = modeFiltered.filter(matchesCity);
+    return cityFiltered.length > 0 ? cityFiltered : modeFiltered;
+  }, [stations, broadcastMode, matchesCity]);
+
+  const homePrimaryPreview = useMemo(() => {
+    const others = primaryListStations.filter((s) => s.id !== activeStation.id);
+    return (others.length >= 3 ? others : primaryListStations).slice(0, 4);
+  }, [primaryListStations, activeStation.id]);
+
+  const homeSecondaryStrip = useMemo(() => {
+    if (broadcastMode === 'fm') {
+      const priorityIds = [
+        'tv-btv-954',
+        'tv-channeli-886',
+        'tv-somoy-910',
+        'tv-jamuna-882',
+        'tv-tsports-888',
+        'tv-dbc-904',
+        'tv-gtv-906',
+        'tv-desh-894',
+        'tv-channel1-892',
+      ];
+      const allTv = stations.filter((s) => s.isTvAudio);
+      const priority = priorityIds
+        .map((id) => allTv.find((s) => s.id === id))
+        .filter((s): s is Station => Boolean(s));
+      const rest = allTv.filter((s) => !priorityIds.includes(s.id));
+      return [...priority, ...rest].slice(0, 12);
+    }
+    return stations.filter((s) => !s.isTvAudio).slice(0, 12);
+  }, [stations, broadcastMode]);
+
+  const exploreStations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return stations.filter((s) => {
-      const matchesFilter =
-        channelFilter === 'All'
-          ? true
-          : channelFilter === 'BD TV Audio'
-            ? Boolean(s.isTvAudio)
-            : !s.isTvAudio;
-
+      const matchesMode = broadcastMode === 'tv' ? Boolean(s.isTvAudio) : !s.isTvAudio;
+      const matchesRegion = matchesCity(s);
       const matchesQuery =
         !q ||
         s.name.toLowerCase().includes(q) ||
         s.city.toLowerCase().includes(q) ||
         s.currentShow.toLowerCase().includes(q) ||
         s.frequency.includes(q);
-
-      return matchesFilter && matchesQuery;
+      return q ? matchesQuery : matchesMode && matchesRegion;
     });
-  }, [stations, channelFilter, searchQuery]);
+  }, [stations, broadcastMode, matchesCity, searchQuery]);
 
-  const favoriteStations = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return stations.filter((s) => {
-      if (!favorites.includes(s.id)) return false;
-      if (!q) return true;
-      return (
-        s.name.toLowerCase().includes(q) ||
-        s.city.toLowerCase().includes(q) ||
-        s.frequency.includes(q)
-      );
-    });
-  }, [stations, favorites, searchQuery]);
+  const favoriteStations = useMemo(
+    () => stations.filter((s) => favorites.includes(s.id)),
+    [stations, favorites]
+  );
 
   const isActiveStationFav = favorites.includes(activeStation.id);
 
-  const heroStatusText = isRecording
-    ? `Recording · ${formatTimer(recDurationSec)}`
-    : isBuffering
-      ? 'Connecting...'
-      : isPlaying
-        ? 'Now playing'
-        : 'Radio paused';
-
   return (
-    <div className="min-h-screen flex flex-col bg-[#F3F4F6] text-neutral-900 dark:bg-black dark:text-white">
-      <main className="flex-1 w-full max-w-lg lg:max-w-5xl mx-auto px-4 sm:px-6 pt-safe pb-24 lg:py-10">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-8 items-start">
-          {/* Left / Top: Minimalist Hero + Scan/Options + Tuner Card */}
-          <section className="lg:col-span-6 space-y-4">
-            {/* Centered Hero Readout matching reference screenshot */}
-            <header className="pt-5 pb-2 text-center space-y-1">
-              <h1 className="text-2xl sm:text-3xl font-normal tracking-tight text-neutral-900 dark:text-white">
-                {heroStatusText}
-              </h1>
-              <p className="text-2xl sm:text-3xl font-normal tracking-tight tabular-nums text-neutral-900 dark:text-white">
-                {dialFreq.toFixed(1)} MHz
-              </p>
-              <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400 truncate px-4">
-                {isStaticOnly
-                  ? 'Between Stations'
-                  : sleepMinutesLeft !== null
-                    ? `${activeStation.name} · Sleep ${sleepMinutesLeft}m`
-                    : activeStation.name}
-              </p>
-            </header>
+    <div className="min-h-screen flex flex-col bg-[#F4F7FA] text-slate-900 dark:bg-[#050914] dark:text-white">
+      {/* Top Bar */}
+      <header className="lg:sticky lg:top-0 z-30 h-14 pt-safe bg-[#F4F7FA]/90 dark:bg-[#050914]/95 backdrop-blur-md border-b border-slate-200/80 dark:border-white/5">
+        <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-4">
+          {/* Brand Lockup matching screenshot */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className="flex items-center gap-2.5 shrink-0 min-h-[44px] focus-visible:outline-2 focus-visible:outline-emerald-500 rounded-lg"
+          >
+            {/* Emerald equalizer glyph */}
+            <span className="flex items-center gap-0.5 h-5" aria-hidden="true">
+              <span className="w-0.5 h-2 rounded-full bg-emerald-500" />
+              <span className="w-0.5 h-4 rounded-full bg-emerald-500" />
+              <span className="w-0.5 h-5 rounded-full bg-emerald-400" />
+              <span className="w-0.5 h-3.5 rounded-full bg-emerald-500" />
+              <span className="w-0.5 h-2 rounded-full bg-emerald-500" />
+            </span>
 
-            {/* Right-aligned Scan + Options (⋮) row */}
-            <div className="flex items-center justify-between gap-2 px-1">
-              <span className="text-xs text-neutral-500 dark:text-neutral-400">
-                SATHIL Radio
-              </span>
+            <span className="w-px h-5 bg-slate-300 dark:bg-white/20" aria-hidden="true" />
 
-              <div className="flex items-center gap-1">
+            <span className="font-display text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+              BD FM Radio
+            </span>
+
+            {/* Bangladesh Flag SVG */}
+            <svg
+              viewBox="0 0 28 18"
+              className="w-6 h-4 rounded-[2px] shrink-0 shadow-xs"
+              aria-label="Bangladesh"
+            >
+              <rect width="28" height="18" fill="#006A4E" />
+              <circle cx="12.5" cy="9" r="5.2" fill="#F42A41" />
+            </svg>
+          </button>
+
+          {/* Desktop Navigation */}
+          <nav className="hidden lg:flex items-center gap-7 text-sm font-medium" aria-label="Primary navigation">
+            {(
+              [
+                { id: 'home', label: 'Home' },
+                { id: 'explore', label: 'Explore' },
+                { id: 'favorites', label: 'Favorites' },
+              ] as const
+            ).map((tab) => {
+              const current = activeTab === tab.id;
+              return (
                 <button
+                  key={tab.id}
                   type="button"
-                  onClick={() => handleStepStation(1)}
-                  className="min-h-[44px] px-3 rounded-full text-sm font-medium text-neutral-800 dark:text-white hover:bg-neutral-200/70 dark:hover:bg-white/10 active:scale-95 transition-all"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    current
+                      ? 'border-emerald-500 text-emerald-600 dark:text-emerald-400'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
                 >
-                  Scan
+                  {tab.label}
                 </button>
+              );
+            })}
+          </nav>
+
+          {/* Settings Gear Button */}
+          <button
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            aria-label="Open BD FM Radio settings"
+            className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10 transition-colors shrink-0"
+          >
+            <Settings className="w-5 h-5" aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 w-full max-w-lg lg:max-w-6xl mx-auto px-4 sm:px-6 pt-4 pb-24 lg:py-8 space-y-5">
+        {/* Top Segmented Mode Toggle: FM Radio | TV Channel */}
+        <div className="max-w-xl mx-auto lg:mx-0">
+          <div className="grid grid-cols-2 p-1 rounded-full bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 shadow-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setBroadcastMode('fm');
+                const firstFm = stations.find((s) => !s.isTvAudio);
+                if (activeStation.isTvAudio && firstFm && !isPlaying) {
+                  setActiveStation(firstFm);
+                  setDialFreq(firstFm.freqValue);
+                }
+              }}
+              className={`min-h-[44px] rounded-full px-4 flex items-center justify-center gap-2 text-sm font-semibold transition-all whitespace-nowrap ${
+                broadcastMode === 'fm'
+                  ? 'bg-emerald-500 text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Radio className="w-4 h-4" aria-hidden="true" />
+              <span>FM Radio</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBroadcastMode('tv');
+                const firstTv = stations.find((s) => s.isTvAudio);
+                if (!activeStation.isTvAudio && firstTv && !isPlaying) {
+                  setActiveStation(firstTv);
+                  setDialFreq(firstTv.freqValue);
+                }
+              }}
+              className={`min-h-[44px] rounded-full px-4 flex items-center justify-center gap-2 text-sm font-semibold transition-all whitespace-nowrap ${
+                broadcastMode === 'tv'
+                  ? 'bg-emerald-500 text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Tv className="w-4 h-4" aria-hidden="true" />
+              <span>TV Channel</span>
+            </button>
+          </div>
+        </div>
+
+        {/* City / Region Filter Row: All Bangladesh | Dhaka | Chattogram */}
+        {activeTab !== 'favorites' && (
+          <div className="grid grid-cols-3 gap-2 max-w-xl mx-auto lg:mx-0">
+            {(['All Bangladesh', 'Dhaka', 'Chattogram'] as const).map((city) => {
+              const active = cityFilter === city;
+              return (
                 <button
+                  key={city}
                   type="button"
-                  onClick={() => setIsOptionsOpen(true)}
-                  aria-label="Radio options"
-                  className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-neutral-800 dark:text-white hover:bg-neutral-200/70 dark:hover:bg-white/10 active:scale-95 transition-all"
+                  onClick={() => setCityFilter(city)}
+                  className={`min-h-[38px] px-2.5 rounded-full text-xs sm:text-sm font-medium transition-colors whitespace-nowrap truncate ${
+                    active
+                      ? 'bg-emerald-500 text-white shadow-xs'
+                      : 'bg-white dark:bg-[#0B1222] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-white/15 hover:border-emerald-500/50'
+                  }`}
                 >
-                  <MoreVertical className="w-5 h-5" aria-hidden="true" />
+                  {city}
                 </button>
-              </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* HOME TAB */}
+        {activeTab === 'home' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+            {/* Left / Top: Featured Hero Player Card */}
+            <div className="lg:col-span-5 space-y-3">
+              <FMDialTuner
+                dialFreq={dialFreq}
+                stations={stations}
+                activeStation={activeStation}
+                isPlaying={isPlaying}
+                isBuffering={isBuffering}
+                isStaticOnly={isStaticOnly}
+                isFavorite={isActiveStationFav}
+                isRecording={isRecording}
+                recDurationLabel={formatTimer(recDurationSec)}
+                volume={volume}
+                isMuted={isMuted}
+                loudnessBoost={loudnessBoost}
+                onDialChange={handleDialChange}
+                onSelectStation={(st) => handleSelectStation(st, true)}
+                onStepStation={handleStepStation}
+                onTogglePlay={handleTogglePlay}
+                onToggleRecord={() => void handleToggleRecord()}
+                onToggleFavorite={() => handleToggleFavorite(activeStation.id)}
+                onVolumeChange={handleVolumeChange}
+                onToggleMute={handleToggleMute}
+                onToggleLoudnessBoost={handleToggleLoudnessBoost}
+              />
+
+              {recNotice && !isRecording && (
+                <div className="rounded-2xl bg-white dark:bg-[#0B1222] border border-emerald-500/40 px-4 py-2.5 flex items-center justify-between gap-3">
+                  <span className="text-xs text-slate-700 dark:text-slate-200 truncate">
+                    {recNotice}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('favorites');
+                      setFavoritesSubTab('recordings');
+                    }}
+                    className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline shrink-0"
+                  >
+                    Recordings ({recordings.length})
+                  </button>
+                </div>
+              )}
+
+              {audioError && (
+                <div className="rounded-2xl bg-white dark:bg-[#0B1222] border border-amber-500/40 px-4 py-2.5 flex items-center justify-between gap-3">
+                  <p className="text-xs text-slate-700 dark:text-slate-200">{audioError}</p>
+                  <button
+                    type="button"
+                    onClick={() => handleStepStation(1)}
+                    className="min-h-[36px] px-3 rounded-full bg-emerald-500 text-white text-xs font-semibold shrink-0"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* Rounded Tuner Card */}
-            <FMDialTuner
-              dialFreq={dialFreq}
-              stations={stations}
-              activeStation={activeStation}
-              isPlaying={isPlaying}
-              isBuffering={isBuffering}
-              isStaticOnly={isStaticOnly}
-              isFavorite={isActiveStationFav}
-              isRecording={isRecording}
-              recDurationLabel={formatTimer(recDurationSec)}
-              volume={volume}
-              isMuted={isMuted}
-              onDialChange={handleDialChange}
-              onSelectStation={(st) => handleSelectStation(st, true)}
-              onStepStation={handleStepStation}
-              onTogglePlay={handleTogglePlay}
-              onToggleRecord={() => void handleToggleRecord()}
-              onToggleFavorite={() => handleToggleFavorite(activeStation.id)}
-              onVolumeChange={handleVolumeChange}
-              onToggleMute={handleToggleMute}
-            />
-
-            {/* Quiet inline toast for saved clip or stream issue */}
-            {recNotice && !isRecording && (
-              <div className="rounded-2xl bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/5 px-4 py-2.5 flex items-center justify-between gap-3">
-                <span className="text-xs text-neutral-700 dark:text-neutral-300 truncate">
-                  {recNotice}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('recordings')}
-                  className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline shrink-0"
-                >
-                  Open
-                </button>
-              </div>
-            )}
-
-            {audioError && (
-              <div className="rounded-2xl bg-white dark:bg-[#17171A] border border-amber-500/40 px-4 py-2.5 flex items-center justify-between gap-3">
-                <p className="text-xs text-neutral-700 dark:text-neutral-200">{audioError}</p>
-                <button
-                  type="button"
-                  onClick={() => handleStepStation(1)}
-                  className="min-h-[36px] px-3 rounded-full bg-blue-600 text-white text-xs font-semibold shrink-0"
-                >
-                  Next
-                </button>
-              </div>
-            )}
-          </section>
-
-          {/* Right / Bottom: Clean List Card (Favourites / Stations / Recordings) */}
-          <section className="lg:col-span-6 space-y-3">
-            {/* Desktop Tab Switcher (mobile uses the bottom bar matching the screenshot) */}
-            <div className="hidden lg:flex items-center justify-between border-b border-neutral-200 dark:border-white/10 px-1">
-              <div className="flex items-center gap-6">
-                {(
-                  [
-                    { id: 'favorites', label: `Favourites (${favoriteStations.length})` },
-                    { id: 'stations', label: `Stations (${stations.length})` },
-                    { id: 'recordings', label: `Recordings (${recordings.length})` },
-                  ] as const
-                ).map((tab) => {
-                  const isCurrent = activeTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`py-3 text-sm font-medium border-b-2 transition-colors ${
-                        isCurrent
-                          ? 'border-neutral-900 dark:border-white text-neutral-900 dark:text-white'
-                          : 'border-transparent text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Compact Filter + Search Row for Stations / Favourites */}
-            {activeTab !== 'recordings' && (
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 overflow-x-auto">
-                    {(['All', 'FM Radio', 'BD TV Audio'] as const).map((filter) => (
-                      <button
-                        key={filter}
-                        type="button"
-                        onClick={() => setChannelFilter(filter)}
-                        className={`min-h-[36px] px-3.5 rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                          channelFilter === filter
-                            ? 'bg-neutral-900 text-white dark:bg-white dark:text-black'
-                            : 'bg-white dark:bg-[#17171A] text-neutral-600 dark:text-neutral-400 border border-neutral-200 dark:border-white/5'
-                        }`}
-                      >
-                        {filter}
-                      </button>
-                    ))}
-                  </div>
-
-                  {activeTab === 'stations' && (
-                    <button
-                      type="button"
-                      onClick={() => void handleFetchLiveDirectory()}
-                      disabled={directoryLoading}
-                      aria-label="Fetch extra live Bangladesh radio streams"
-                      className="min-h-[36px] px-3 rounded-full bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/5 text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${directoryLoading ? 'animate-spin' : ''}`}
-                        aria-hidden="true"
-                      />
-                      <span>More</span>
-                    </button>
-                  )}
+            {/* Right / Bottom: FM Stations + TV Channel Audio Strip */}
+            <div className="lg:col-span-7 space-y-6">
+              {/* Primary List Section */}
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+                    {broadcastMode === 'fm' ? 'FM Stations' : 'TV Channels'}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('explore')}
+                    className="min-h-[36px] inline-flex items-center gap-0.5 text-sm font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
+                  >
+                    <span>See all</span>
+                    <ChevronRight className="w-4 h-4" aria-hidden="true" />
+                  </button>
                 </div>
 
-                <div className="relative">
-                  <Search
-                    className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search Bangladesh FM, TV channel, or MHz..."
-                    aria-label="Search Bangladesh stations"
-                    className="w-full min-h-[44px] pl-10 pr-4 rounded-2xl bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/5 text-sm text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:border-blue-500"
-                  />
-                </div>
-
-                {directoryNotice && (
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400 px-2">
-                    {directoryNotice}
-                  </p>
-                )}
-              </div>
-            )}
-
-            {/* List Card */}
-            {activeTab === 'stations' && (
-              <div className="rounded-3xl bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/5 divide-y divide-neutral-200 dark:divide-white/10 overflow-hidden lg:max-h-[520px] lg:overflow-y-auto">
-                {filteredStations.length === 0 ? (
-                  <div className="p-8 text-center text-sm text-neutral-500 dark:text-neutral-400">
-                    No matching channels found.
-                  </div>
-                ) : (
-                  filteredStations.map((station) => (
+                <div className="space-y-2.5">
+                  {homePrimaryPreview.map((station) => (
                     <StationRow
                       key={station.id}
                       station={station}
                       isActive={station.id === activeStation.id && !isStaticOnly}
                       isPlaying={isPlaying}
                       isFavorite={favorites.includes(station.id)}
-                      onSelect={(st) => handleSelectStation(st, true)}
+                      onSelect={handleToggleStation}
                       onToggleFavorite={handleToggleFavorite}
                     />
-                  ))
-                )}
+                  ))}
+                </div>
+              </section>
+
+              {/* Secondary Horizontal Audio Strip (TV Channel Audio / FM Radio) */}
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+                    {broadcastMode === 'fm' ? 'TV Channel Audio' : 'FM Radio Stations'}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBroadcastMode(broadcastMode === 'fm' ? 'tv' : 'fm');
+                      setActiveTab('explore');
+                    }}
+                    className="min-h-[36px] inline-flex items-center gap-0.5 text-sm font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
+                  >
+                    <span>See all</span>
+                    <ChevronRight className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className="flex items-stretch gap-2.5 overflow-x-auto pb-1 lg:grid lg:grid-cols-3 lg:overflow-visible">
+                  {homeSecondaryStrip.map((station) => {
+                    const isCurrent = station.id === activeStation.id && !isStaticOnly;
+                    return (
+                      <button
+                        key={station.id}
+                        type="button"
+                        onClick={() => handleToggleStation(station)}
+                        className={`min-h-[54px] shrink-0 lg:shrink px-3 py-2.5 rounded-2xl border flex items-center justify-between gap-2.5 transition-colors ${
+                          isCurrent
+                            ? 'bg-emerald-50 dark:bg-[#0D2322] border-emerald-500/70'
+                            : 'bg-white dark:bg-[#0B1222] border-slate-200 dark:border-white/10 hover:border-emerald-500/40'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Headphones
+                            className="w-4 h-4 text-emerald-500 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span
+                            className="w-px h-5 bg-slate-200 dark:bg-white/15 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span className="text-xs sm:text-sm font-medium text-slate-900 dark:text-white whitespace-nowrap truncate max-w-[96px] lg:max-w-[115px]">
+                            {shortenTvLabel(station.name)}
+                          </span>
+                        </div>
+
+                        <SpectrumVisualizer
+                          isPlaying={isCurrent && isPlaying}
+                          isBuffering={isCurrent && isBuffering}
+                          compact
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* EXPLORE TAB: Full Searchable 60+ Channel Directory */}
+        {activeTab === 'explore' && (
+          <section className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="relative flex-1">
+                <Search
+                  className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search BD radio, Jamuna TV, T Sports, Channel i, or MHz..."
+                  aria-label="Search Bangladesh stations and TV channels"
+                  className="w-full min-h-[44px] pl-10 pr-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+                />
               </div>
+
+              <button
+                type="button"
+                onClick={() => void handleFetchLiveDirectory()}
+                disabled={directoryLoading}
+                className="min-h-[44px] px-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 flex items-center justify-center gap-2 shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 text-emerald-500 ${directoryLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Load More BD Radio</span>
+              </button>
+            </div>
+
+            {directoryNotice && (
+              <p className="text-xs text-slate-500 dark:text-slate-400 px-1">{directoryNotice}</p>
             )}
 
-            {activeTab === 'favorites' && (
-              <div className="rounded-3xl bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/5 divide-y divide-neutral-200 dark:divide-white/10 overflow-hidden lg:max-h-[520px] lg:overflow-y-auto">
-                {favoriteStations.length === 0 ? (
-                  <div className="p-8 text-center space-y-2.5">
-                    <Star
-                      className="w-6 h-6 text-neutral-400 dark:text-neutral-500 mx-auto"
-                      aria-hidden="true"
-                    />
-                    <p className="text-sm text-neutral-600 dark:text-neutral-300">
-                      No favourite channels yet
-                    </p>
-                    <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                      Tap the star icon next to any radio or TV channel to save it here.
-                    </p>
-                  </div>
-                ) : (
-                  favoriteStations.map((station) => (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+              {exploreStations.length === 0 ? (
+                <div className="lg:col-span-2 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                  No matching Bangladesh channels found.
+                </div>
+              ) : (
+                exploreStations.map((station) => (
+                  <StationRow
+                    key={station.id}
+                    station={station}
+                    isActive={station.id === activeStation.id && !isStaticOnly}
+                    isPlaying={isPlaying}
+                    isFavorite={favorites.includes(station.id)}
+                    onSelect={handleToggleStation}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                ))
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* FAVORITES & RECORDINGS TAB */}
+        {activeTab === 'favorites' && (
+          <section className="space-y-4">
+            <div className="flex items-center gap-2 max-w-md">
+              <button
+                type="button"
+                onClick={() => setFavoritesSubTab('channels')}
+                className={`min-h-[40px] px-4 rounded-full text-xs sm:text-sm font-semibold transition-colors ${
+                  favoritesSubTab === 'channels'
+                    ? 'bg-emerald-500 text-white'
+                    : 'bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Saved Channels ({favoriteStations.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFavoritesSubTab('recordings')}
+                className={`min-h-[40px] px-4 rounded-full text-xs sm:text-sm font-semibold transition-colors ${
+                  favoritesSubTab === 'recordings'
+                    ? 'bg-emerald-500 text-white'
+                    : 'bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Recordings ({recordings.length})
+              </button>
+            </div>
+
+            {favoritesSubTab === 'channels' ? (
+              favoriteStations.length === 0 ? (
+                <div className="rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 p-8 text-center space-y-2.5">
+                  <Heart
+                    className="w-7 h-7 text-slate-400 mx-auto"
+                    aria-hidden="true"
+                  />
+                  <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                    No favorite stations saved yet
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Tap the heart icon on any radio or TV channel to save it here.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                  {favoriteStations.map((station) => (
                     <StationRow
                       key={station.id}
                       station={station}
                       isActive={station.id === activeStation.id && !isStaticOnly}
                       isPlaying={isPlaying}
                       isFavorite
-                      onSelect={(st) => handleSelectStation(st, true)}
+                      onSelect={handleToggleStation}
                       onToggleFavorite={handleToggleFavorite}
                     />
-                  ))
-                )}
-              </div>
-            )}
-
-            {activeTab === 'recordings' && (
+                  ))}
+                </div>
+              )
+            ) : (
               <RecordingsView
                 recordings={recordings}
                 onDelete={(id) => void handleDeleteRecording(id)}
-                onGoToTuner={() => setActiveTab('stations')}
+                onGoToTuner={() => setActiveTab('home')}
               />
             )}
           </section>
-        </div>
+        )}
       </main>
 
-      {/* Mobile Bottom Tab Bar matching screenshot (Favourites | Stations | Recordings) */}
+      {/* Mobile Bottom Navigation matching screenshot: Home | Explore | Favorites */}
       <nav
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 pb-safe bg-[#F3F4F6]/95 dark:bg-black/95 backdrop-blur-md border-t border-neutral-200 dark:border-white/10"
-        aria-label="Radio sections"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 pb-safe bg-white/95 dark:bg-[#050914]/95 backdrop-blur-md border-t border-slate-200 dark:border-white/10"
+        aria-label="Mobile navigation"
       >
         <div className="max-w-lg mx-auto h-full grid grid-cols-3">
           {(
             [
-              { id: 'favorites', label: 'Favourites' },
-              { id: 'stations', label: 'Stations' },
-              { id: 'recordings', label: 'Recordings' },
+              { id: 'home', label: 'Home', Icon: Home },
+              { id: 'explore', label: 'Explore', Icon: Compass },
+              { id: 'favorites', label: 'Favorites', Icon: Heart },
             ] as const
-          ).map((tab) => {
-            const isCurrent = activeTab === tab.id;
+          ).map(({ id, label, Icon }) => {
+            const current = activeTab === id;
             return (
               <button
-                key={tab.id}
+                key={id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className="flex flex-col items-center justify-center min-h-[44px] transition-colors"
+                onClick={() => setActiveTab(id)}
+                className="relative flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors"
               >
+                <Icon
+                  className={`w-5 h-5 ${
+                    current
+                      ? 'text-emerald-500 fill-emerald-500/20'
+                      : 'text-slate-500 dark:text-slate-300'
+                  }`}
+                  aria-hidden="true"
+                />
                 <span
-                  className={`text-sm pb-1 border-b-2 transition-colors ${
-                    isCurrent
-                      ? 'font-medium text-neutral-900 dark:text-white border-neutral-900 dark:border-white'
-                      : 'font-normal text-neutral-500 dark:text-neutral-400 border-transparent'
+                  className={`text-[11px] font-medium ${
+                    current
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-300'
                   }`}
                 >
-                  {tab.label}
+                  {label}
                 </span>
+                {current && (
+                  <span
+                    className="w-12 h-0.5 rounded-full bg-emerald-500 absolute bottom-1"
+                    aria-hidden="true"
+                  />
+                )}
               </button>
             );
           })}
         </div>
       </nav>
 
-      {/* Radio Options Sheet (Sleep Timer, EQ, Signal Source, Appearance) */}
+      {/* Settings Sheet (Sleep Timer, EQ, Signal Source, Appearance) */}
       <SleepTimerModal
-        isOpen={isOptionsOpen}
-        onClose={() => setIsOptionsOpen(false)}
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
         sleepMinutesLeft={sleepMinutesLeft}
         onSetSleepTimer={(mins) => setSleepMinutesLeft(mins)}
         audioMode={audioPreference}
         onChangeAudioMode={handleChangeAudioMode}
         eqPreset={eqPreset}
         onChangeEqPreset={handleEqChange}
+        loudnessBoost={loudnessBoost}
+        onToggleLoudnessBoost={handleToggleLoudnessBoost}
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
       />

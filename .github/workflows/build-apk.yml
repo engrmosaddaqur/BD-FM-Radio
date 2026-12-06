@@ -1,4 +1,4 @@
-name: Build SATHIL Radio Android APK
+name: Build BD FM Radio Android APK
 
 on:
   push:
@@ -120,14 +120,14 @@ jobs:
           APK_PATH="$(find android/app/build/outputs/apk -name "*.apk" | head -n 1)"
           echo "Found APK: $APK_PATH"
           test -n "$APK_PATH"
-          cp "$APK_PATH" release-apk/SATHIL-Radio.apk
-          ls -lh release-apk/SATHIL-Radio.apk
+          cp "$APK_PATH" release-apk/BD-FM-Radio.apk
+          ls -lh release-apk/BD-FM-Radio.apk
 
-      - name: Upload SATHIL Radio APK Artifact
+      - name: Upload BD FM Radio APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SATHIL-Radio-APK
-          path: release-apk/SATHIL-Radio.apk
+          name: BD-FM-Radio-APK
+          path: release-apk/BD-FM-Radio.apk
           retention-days: 30
           if-no-files-found: error
 
@@ -142,24 +142,42 @@ jobs:
       - name: Download APK Artifact
         uses: actions/download-artifact@v4
         with:
-          name: SATHIL-Radio-APK
+          name: BD-FM-Radio-APK
           path: release-apk
 
       - name: Attach APK to Tagged Release
+        id: tagged_release
         if: startsWith(github.ref, 'refs/tags/v')
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          files: release-apk/SATHIL-Radio.apk
+          files: release-apk/BD-FM-Radio.apk
+          overwrite_files: true
           generate_release_notes: true
 
       - name: Attach APK to Latest Release (for direct mobile download)
+        id: latest_release
         if: "!startsWith(github.ref, 'refs/tags/v')"
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: SATHIL Radio Latest APK
-          body: Direct Android APK download for SATHIL Radio (Bangladesh Radio & TV Audio).
-          files: release-apk/SATHIL-Radio.apk
+          name: BD FM Radio Latest APK
+          body: Direct Android APK download for BD FM Radio (Bangladesh Radio & TV Audio).
+          files: release-apk/BD-FM-Radio.apk
+          overwrite_files: true
           make_latest: true
+
+      - name: Write APK Download Summary
+        shell: bash
+        run: |
+          {
+            echo "### BD FM Radio Android APK"
+            echo ""
+            if [ "${{ steps.latest_release.outcome }}" = "success" ] || [ "${{ steps.tagged_release.outcome }}" = "success" ]; then
+              echo "- **Direct APK Download:** https://github.com/${{ github.repository }}/releases/latest/download/BD-FM-Radio.apk"
+            else
+              echo "- **Release upload skipped** (enable *Read and write permissions* under **Settings -> Actions -> General -> Workflow permissions** to publish to Releases)."
+            fi
+            echo "- **Actions Artifact (ZIP containing \`BD-FM-Radio.apk\`):** Download \`BD-FM-Radio-APK\` from the **Artifacts** section at the bottom of this workflow run."
+          } >> "$GITHUB_STEP_SUMMARY"

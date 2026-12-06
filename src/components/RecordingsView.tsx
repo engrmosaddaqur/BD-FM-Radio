@@ -105,56 +105,59 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
 
   if (recordings.length === 0) {
     return (
-      <div className="rounded-3xl bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/5 p-8 text-center space-y-3">
-        <div className="w-11 h-11 rounded-full bg-red-500/10 text-red-500 flex items-center justify-center mx-auto">
+      <div className="rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 p-8 text-center space-y-3">
+        <div className="w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center mx-auto">
           <Disc className="w-5 h-5" aria-hidden="true" />
         </div>
-        <p className="text-sm font-medium text-neutral-900 dark:text-white">
-          No recordings yet
+        <p className="text-sm font-medium text-slate-900 dark:text-white">
+          No recordings saved yet
         </p>
-        <p className="text-xs text-neutral-500 dark:text-neutral-400 max-w-xs mx-auto">
-          Tap the red record button on the radio card while listening to save broadcasts.
+        <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
+          Tap the record button on the player card while listening to save any live broadcast.
         </p>
         <button
           type="button"
           onClick={onGoToTuner}
-          className="min-h-[40px] px-4 py-2 rounded-full bg-blue-600 text-white text-xs font-semibold"
+          className="min-h-[40px] px-4 py-2 rounded-full bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold transition-colors"
         >
-          Back to Stations
+          Back to Home
         </button>
       </div>
     );
   }
 
   return (
-    <div className="rounded-3xl bg-white dark:bg-[#17171A] border border-neutral-200 dark:border-white/5 divide-y divide-neutral-200 dark:divide-white/10 overflow-hidden">
+    <div className="space-y-2.5">
       {recordings.map((rec) => {
         const isCurrent = playingId === rec.id;
         const progressPct =
           isCurrent && duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
         return (
-          <div key={rec.id} className="p-4 space-y-2.5">
+          <div
+            key={rec.id}
+            className="rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 p-3.5 space-y-2.5"
+          >
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <button
                   type="button"
                   onClick={() => togglePlayRecording(rec)}
                   aria-label={isCurrent ? `Pause ${rec.stationName}` : `Play ${rec.stationName}`}
-                  className="min-h-[44px] min-w-[44px] rounded-full bg-blue-600 text-white flex items-center justify-center shrink-0 hover:bg-blue-700 transition-colors"
+                  className="min-h-[44px] min-w-[44px] rounded-full bg-emerald-500 text-white flex items-center justify-center shrink-0 hover:bg-emerald-600 transition-colors"
                 >
                   {isCurrent ? (
-                    <Pause className="w-4 h-4" aria-hidden="true" />
+                    <Pause className="w-4 h-4 fill-current" aria-hidden="true" />
                   ) : (
-                    <Play className="w-4 h-4 ml-0.5" aria-hidden="true" />
+                    <Play className="w-4 h-4 fill-current ml-0.5" aria-hidden="true" />
                   )}
                 </button>
 
                 <div className="min-w-0">
-                  <p className="text-sm font-medium text-neutral-900 dark:text-white truncate">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
                     {rec.frequency} MHz · {rec.stationName}
                   </p>
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums truncate">
+                  <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
                     {formatDuration(rec.durationSec)} · {formatBytes(rec.sizeBytes)} ·{' '}
                     {new Date(rec.createdAt).toLocaleDateString()}
                   </p>
@@ -166,7 +169,7 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
                   type="button"
                   onClick={() => handleDownload(rec)}
                   aria-label={`Download recording from ${rec.stationName}`}
-                  className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/5 transition-colors"
+                  className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
                 >
                   <Download className="w-4 h-4" aria-hidden="true" />
                 </button>
@@ -181,7 +184,7 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
                     onDelete(rec.id);
                   }}
                   aria-label={`Delete recording from ${rec.stationName}`}
-                  className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:text-red-500 hover:bg-neutral-100 dark:hover:bg-white/5 transition-colors"
+                  className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-red-500 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
                 >
                   <Trash2 className="w-4 h-4" aria-hidden="true" />
                 </button>
@@ -190,16 +193,16 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
 
             {isCurrent && (
               <div className="flex items-center gap-2.5 pt-1">
-                <span className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
                   {formatDuration(Math.floor(currentTime))}
                 </span>
-                <div className="flex-1 h-1 rounded-full bg-neutral-200 dark:bg-white/10 overflow-hidden">
+                <div className="flex-1 h-1 rounded-full bg-slate-200 dark:bg-white/10 overflow-hidden">
                   <div
-                    className="h-full bg-blue-500 transition-all duration-150"
+                    className="h-full bg-emerald-500 transition-all duration-150"
                     style={{ width: `${progressPct}%` }}
                   />
                 </div>
-                <span className="font-mono text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
                   {formatDuration(Math.floor(duration || rec.durationSec))}
                 </span>
               </div>
