@@ -1,3 +1,4 @@
+import Hls from 'hls.js';
 import { saveRecording } from '../storage/recordingsDb';
 import { AudioSourceMode, EqPreset, RecordingItem, Station, SynthProfile } from '../types/radio';
 
@@ -17,9 +18,24 @@ type RecordingCallback = (recState: {
   error: string | null;
 }) => void;
 
+interface PlaybackStrategy {
+  kind: 'proxy-webaudio' | 'hls-webaudio' | 'hls-opaque' | 'direct-webaudio' | 'direct-opaque';
+  url: string;
+}
+
+function isHlsStreamUrl(url: string): boolean {
+  return /\.m3u8(\?|$|#)/i.test(url);
+}
+
 class FMAudioEngine {
   private audioEl: HTMLAudioElement | null = null;
   private fallbackDirectAudioEl: HTMLAudioElement | null = null;
+  private hls: Hls | null = null;
+  private activeAudioEl: HTMLAudioElement | null = null;
+  private activeAttemptId = 0;
+  private onActiveAttemptFail: (() => void) | null = null;
+  private attemptTimerId: number | null = null;
+
   private ctx: AudioContext | null = null;
   private highpassFilter: BiquadFilterNode | null = null;
   private preampGain: GainNode | null = null;
@@ -116,18 +132,10 @@ class FMAudioEngine {
     return proto === 'http:' || proto === 'https:';
   }
 
-  private getProxyUrl(stationOrUrl: Station | string): string {
-    if (typeof stationOrUrl === 'string') {
-      const endpoint = stationOrUrl.toLowerCase().includes('.m3u8')
-        ? '/api/tv-audio'
-        : '/api/stream';
-      return `${endpoint}?url=${encodeURIComponent(stationOrUrl)}`;
-    }
+  private getProxyUrl(streamUrl: string, isTvAudio?: boolean): string {
     const endpoint =
-      stationOrUrl.isTvAudio || stationOrUrl.streamUrl.toLowerCase().includes('.m3u8')
-        ? '/api/tv-audio'
-        : '/api/stream';
-    return `${endpoint}?url=${encodeURIComponent(stationOrUrl.streamUrl)}`;
+      isTvAudio || isHlsStreamUrl(streamUrl) ? '/api/tv-audio' : '/api/stream';
+    return `${endpoint}?url=${encodeURIComponent(streamUrl)}`;
   }
 
   private ensureContext(): AudioContext {
@@ -248,38 +256,59 @@ class FMAudioEngine {
     return this.loudnessBoost;
   }
 
+  private clearAttemptTimer() {
+    if (this.attemptTimerId !== null) {
+      window.clearTimeout(this.attemptTimerId);
+      this.attemptTimerId = null;
+    }
+  }
+
   private ensureWebAudioStreamElement(): HTMLAudioElement {
     if (!this.audioEl) {
       this.audioEl = new Audio();
       this.audioEl.preload = 'none';
-      // Same-origin /api/stream supports CORS cleanly so EQ + Analyser work without muting
       this.audioEl.crossOrigin = 'anonymous';
 
       this.audioEl.addEventListener('playing', () => {
-        if (!this.isPlayingState || this.isStaticOnlyState) return;
+        if (this.activeAudioEl !== this.audioEl || !this.isPlayingState || this.isStaticOnlyState) {
+          return;
+        }
+        this.clearAttemptTimer();
         this.isBufferingState = false;
         this.activeMode = 'live-stream';
         this.emit(null);
       });
 
       this.audioEl.addEventListener('waiting', () => {
-        if (this.isPlayingState && !this.isStaticOnlyState && this.activeMode === 'live-stream') {
+        if (
+          this.activeAudioEl === this.audioEl &&
+          this.isPlayingState &&
+          !this.isStaticOnlyState &&
+          this.activeMode === 'live-stream'
+        ) {
           this.isBufferingState = true;
           this.emit(null);
         }
       });
 
       this.audioEl.addEventListener('canplay', () => {
-        if (this.isPlayingState && !this.isStaticOnlyState && this.activeMode === 'live-stream') {
+        if (
+          this.activeAudioEl === this.audioEl &&
+          this.isPlayingState &&
+          !this.isStaticOnlyState &&
+          this.activeMode === 'live-stream'
+        ) {
+          this.clearAttemptTimer();
           this.isBufferingState = false;
           this.emit(null);
         }
       });
 
       this.audioEl.addEventListener('error', () => {
-        if (!this.currentStation || !this.isPlayingState || this.isStaticOnlyState) return;
-        // Fallback to direct opaque <audio> element without WebAudio binding
-        void this.playDirectOpaqueFallback(this.currentStation);
+        if (this.activeAudioEl !== this.audioEl || !this.isPlayingState || this.isStaticOnlyState) {
+          return;
+        }
+        this.onActiveAttemptFail?.();
       });
     }
 
@@ -308,41 +337,208 @@ class FMAudioEngine {
       this.fallbackDirectAudioEl.muted = this.isMuted;
 
       this.fallbackDirectAudioEl.addEventListener('playing', () => {
-        if (!this.isPlayingState || this.isStaticOnlyState) return;
+        if (
+          this.activeAudioEl !== this.fallbackDirectAudioEl ||
+          !this.isPlayingState ||
+          this.isStaticOnlyState
+        ) {
+          return;
+        }
+        this.clearAttemptTimer();
         this.isBufferingState = false;
         this.activeMode = 'live-stream';
         this.emit(null);
       });
 
+      this.fallbackDirectAudioEl.addEventListener('waiting', () => {
+        if (
+          this.activeAudioEl === this.fallbackDirectAudioEl &&
+          this.isPlayingState &&
+          !this.isStaticOnlyState &&
+          this.activeMode === 'live-stream'
+        ) {
+          this.isBufferingState = true;
+          this.emit(null);
+        }
+      });
+
+      this.fallbackDirectAudioEl.addEventListener('canplay', () => {
+        if (
+          this.activeAudioEl === this.fallbackDirectAudioEl &&
+          this.isPlayingState &&
+          !this.isStaticOnlyState &&
+          this.activeMode === 'live-stream'
+        ) {
+          this.clearAttemptTimer();
+          this.isBufferingState = false;
+          this.emit(null);
+        }
+      });
+
       this.fallbackDirectAudioEl.addEventListener('error', () => {
-        if (!this.currentStation || !this.isPlayingState || this.isStaticOnlyState) return;
-        this.handleStreamFailure();
+        if (
+          this.activeAudioEl !== this.fallbackDirectAudioEl ||
+          !this.isPlayingState ||
+          this.isStaticOnlyState
+        ) {
+          return;
+        }
+        this.onActiveAttemptFail?.();
       });
     }
     return this.fallbackDirectAudioEl;
   }
 
-  private async playDirectOpaqueFallback(station: Station) {
-    try {
-      const direct = this.ensureDirectOpaqueElement();
-      direct.volume = this.volume;
-      direct.muted = this.isMuted;
-      direct.src = station.streamUrl;
-      direct.load();
-      await direct.play();
-      this.isBufferingState = false;
-      this.emit(null);
-    } catch {
-      this.handleStreamFailure();
+  private buildStrategies(station: Station): PlaybackStrategy[] {
+    const candidateUrls = [station.streamUrl];
+    if (station.fallbackStreamUrl && station.fallbackStreamUrl !== station.streamUrl) {
+      candidateUrls.push(station.fallbackStreamUrl);
     }
+
+    const strategies: PlaybackStrategy[] = [];
+    const useProxy = this.canUseSameOriginProxy();
+
+    for (const url of candidateUrls) {
+      const hls = isHlsStreamUrl(url);
+      if (useProxy) {
+        strategies.push({
+          kind: 'proxy-webaudio',
+          url: this.getProxyUrl(url, station.isTvAudio),
+        });
+        if (hls) {
+          strategies.push({ kind: 'hls-webaudio', url });
+          strategies.push({ kind: 'hls-opaque', url });
+        } else {
+          strategies.push({ kind: 'direct-opaque', url });
+        }
+      } else if (hls) {
+        strategies.push({ kind: 'hls-webaudio', url });
+        strategies.push({ kind: 'hls-opaque', url });
+        strategies.push({ kind: 'direct-opaque', url });
+      } else {
+        strategies.push({ kind: 'direct-webaudio', url });
+        strategies.push({ kind: 'direct-opaque', url });
+      }
+    }
+
+    return strategies;
+  }
+
+  private runStrategy(
+    sessionId: number,
+    strategy: PlaybackStrategy,
+    onFailure: () => void
+  ) {
+    if (sessionId !== this.playSessionId || !this.isPlayingState || this.isStaticOnlyState) {
+      return;
+    }
+
+    this.stopAudioElements();
+    const attemptId = ++this.activeAttemptId;
+
+    const failOnce = () => {
+      if (
+        sessionId !== this.playSessionId ||
+        attemptId !== this.activeAttemptId ||
+        !this.isPlayingState ||
+        this.isStaticOnlyState
+      ) {
+        return;
+      }
+      this.onActiveAttemptFail = null;
+      this.clearAttemptTimer();
+      onFailure();
+    };
+
+    this.onActiveAttemptFail = failOnce;
+
+    // Timeout if a stream stalls completely during handshake
+    const timeoutMs = strategy.kind === 'proxy-webaudio' ? 19000 : 12000;
+    this.attemptTimerId = window.setTimeout(() => {
+      failOnce();
+    }, timeoutMs);
+
+    if (strategy.kind === 'hls-webaudio' || strategy.kind === 'hls-opaque') {
+      const targetEl =
+        strategy.kind === 'hls-webaudio'
+          ? this.ensureWebAudioStreamElement()
+          : this.ensureDirectOpaqueElement();
+
+      if (strategy.kind === 'hls-opaque') {
+        targetEl.volume = this.volume;
+        targetEl.muted = this.isMuted;
+      }
+
+      this.activeAudioEl = targetEl;
+
+      if (Hls.isSupported()) {
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          backBufferLength: 10,
+          maxBufferLength: 20,
+          manifestLoadingTimeOut: 10000,
+          levelLoadingTimeOut: 10000,
+          fragLoadingTimeOut: 12000,
+        });
+        this.hls = hls;
+
+        let mediaRecovered = false;
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (sessionId !== this.playSessionId || attemptId !== this.activeAttemptId) return;
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecovered) {
+            mediaRecovered = true;
+            hls.recoverMediaError();
+            return;
+          }
+          failOnce();
+        });
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (sessionId !== this.playSessionId || attemptId !== this.activeAttemptId) return;
+          void targetEl.play().catch(() => failOnce());
+        });
+
+        hls.loadSource(strategy.url);
+        hls.attachMedia(targetEl);
+        return;
+      }
+
+      if (targetEl.canPlayType('application/vnd.apple.mpegurl')) {
+        targetEl.src = strategy.url;
+        targetEl.load();
+        void targetEl.play().catch(() => failOnce());
+        return;
+      }
+
+      failOnce();
+      return;
+    }
+
+    const targetEl =
+      strategy.kind === 'direct-opaque'
+        ? this.ensureDirectOpaqueElement()
+        : this.ensureWebAudioStreamElement();
+
+    if (strategy.kind === 'direct-opaque') {
+      targetEl.volume = this.volume;
+      targetEl.muted = this.isMuted;
+    }
+
+    this.activeAudioEl = targetEl;
+    targetEl.src = strategy.url;
+    targetEl.load();
+    void targetEl.play().catch(() => failOnce());
   }
 
   private handleStreamFailure() {
+    this.stopAudioElements();
     this.isBufferingState = false;
     this.isPlayingState = false;
     this.activeMode = 'idle';
     this.emit(
-      'This FM station feed is temporarily offline. Try another frequency or switch to Studio Ambient.'
+      'This channel stream is temporarily offline. Try another station or switch to Studio Ambient.'
     );
   }
 
@@ -458,6 +654,18 @@ class FMAudioEngine {
   }
 
   private stopAudioElements() {
+    this.clearAttemptTimer();
+    this.activeAudioEl = null;
+    this.onActiveAttemptFail = null;
+
+    if (this.hls) {
+      try {
+        this.hls.destroy();
+      } catch {
+        // Ignore destroy errors
+      }
+      this.hls = null;
+    }
     if (this.audioEl) {
       this.audioEl.pause();
       this.audioEl.removeAttribute('src');
@@ -591,39 +799,27 @@ class FMAudioEngine {
       return;
     }
 
+    this.ensureContext();
     this.isBufferingState = true;
     this.activeMode = 'live-stream';
     this.emit(null);
 
-    if (this.canUseSameOriginProxy()) {
-      // Same-origin /api/stream lets Web Audio EQ + Compressor + Loudness Boost run cleanly without CORS muting
-      const audio = this.ensureWebAudioStreamElement();
-      audio.src = this.getProxyUrl(station);
-      audio.load();
-      try {
-        await audio.play();
-        if (sessionId !== this.playSessionId) return;
-        this.isBufferingState = false;
-        this.emit(null);
-      } catch {
-        if (sessionId !== this.playSessionId) return;
-        await this.playDirectOpaqueFallback(station);
+    const strategies = this.buildStrategies(station);
+    let idx = 0;
+
+    const tryNext = () => {
+      if (sessionId !== this.playSessionId || !this.isPlayingState || this.isStaticOnlyState) {
+        return;
       }
-    } else {
-      // On native APK, try CORS Web Audio mastering first, then fall back to opaque native playback
-      const audio = this.ensureWebAudioStreamElement();
-      audio.src = station.streamUrl;
-      audio.load();
-      try {
-        await audio.play();
-        if (sessionId !== this.playSessionId) return;
-        this.isBufferingState = false;
-        this.emit(null);
-      } catch {
-        if (sessionId !== this.playSessionId) return;
-        await this.playDirectOpaqueFallback(station);
+      if (idx >= strategies.length) {
+        this.handleStreamFailure();
+        return;
       }
-    }
+      const next = strategies[idx++];
+      this.runStrategy(sessionId, next, tryNext);
+    };
+
+    tryNext();
   }
 
   pause() {
@@ -728,7 +924,7 @@ class FMAudioEngine {
     this.recAbortController = abortCtrl;
 
     const recordUrl = this.canUseSameOriginProxy()
-      ? this.getProxyUrl(station)
+      ? this.getProxyUrl(station.streamUrl, station.isTvAudio)
       : station.streamUrl;
 
     try {

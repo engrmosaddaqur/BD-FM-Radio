@@ -35,6 +35,7 @@ export interface Station {
   bitrate: string;
   artworkUrl: string;
   streamUrl: string;
+  fallbackStreamUrl?: string;
   synthProfile: SynthProfile;
   description: string;
   isCommunityFeed?: boolean;

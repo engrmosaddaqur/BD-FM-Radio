@@ -59,6 +59,8 @@ function pipeHlsAudioOnly(targetUrl: string, req: express.Request, res: express.
     '1',
     '-reconnect_streamed',
     '1',
+    '-reconnect_on_network_error',
+    '1',
     '-reconnect_delay_max',
     '3',
     '-i',
@@ -103,7 +105,7 @@ function pipeHlsAudioOnly(targetUrl: string, req: express.Request, res: express.
         res.status(504).json({ error: 'TV audio stream timed out' });
       }
     }
-  }, 12000);
+  }, 18000);
 
   ff.stdout.on('data', (chunk: Buffer) => {
     if (!headersSent) {
@@ -184,8 +186,10 @@ async function startServer() {
       const upstream = await fetch(target.toString(), {
         signal: controller.signal,
         headers: {
-          'User-Agent': 'BDFMRadio/1.0',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
           Accept: 'audio/*, */*',
+          'Icy-MetaData': '0',
         },
         redirect: 'follow',
       });

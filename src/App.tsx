@@ -409,15 +409,18 @@ export default function App() {
   const homeSecondaryStrip = useMemo(() => {
     if (broadcastMode === 'fm') {
       const priorityIds = [
-        'tv-btv-954',
+        'tv-btv-948',
         'tv-channeli-886',
         'tv-somoy-910',
         'tv-jamuna-882',
         'tv-tsports-888',
         'tv-dbc-904',
         'tv-gtv-906',
-        'tv-desh-894',
-        'tv-channel1-892',
+        'tv-deshtv-894',
+        'tv-ntv-902',
+        'tv-ekattor-914',
+        'tv-independent-918',
+        'tv-atnnews-922',
       ];
       const allTv = stations.filter((s) => s.isTvAudio);
       const priority = priorityIds
