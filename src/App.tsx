@@ -30,7 +30,7 @@ const DEFAULT_FAVORITES = [
   'tv-channeli-886',
   'tv-tsports-888',
   'tv-dbc-904',
-  'tv-gtv-906',
+  'tv-somoy-910',
 ];
 
 type MainTab = 'home' | 'explore' | 'favorites';
@@ -415,12 +415,12 @@ export default function App() {
         'tv-jamuna-882',
         'tv-tsports-888',
         'tv-dbc-904',
-        'tv-gtv-906',
+        'tv-banglavision-890',
         'tv-deshtv-894',
         'tv-ntv-902',
         'tv-ekattor-914',
-        'tv-independent-918',
         'tv-atnnews-922',
+        'tv-atnbangla-930',
       ];
       const allTv = stations.filter((s) => s.isTvAudio);
       const priority = priorityIds

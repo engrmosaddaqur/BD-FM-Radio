@@ -23,8 +23,27 @@ interface PlaybackStrategy {
   url: string;
 }
 
+interface BackgroundAudioPluginInterface {
+  updateState(options: {
+    stationName: string;
+    frequency: string;
+    showTitle: string;
+    isPlaying: boolean;
+  }): Promise<void>;
+  stop(): Promise<void>;
+  addListener(
+    eventName: 'mediaAction',
+    listenerFunc: (data: { action: 'play' | 'pause' | 'prev' | 'next' | 'stop' }) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
 function isHlsStreamUrl(url: string): boolean {
   return /\.m3u8(\?|$|#)/i.test(url);
+}
+
+function isKnownNoCorsAudioHost(url: string): boolean {
+  const lower = url.toLowerCase();
+  return lower.includes('zeno.fm') || lower.includes('radioking.com');
 }
 
 class FMAudioEngine {
@@ -70,6 +89,14 @@ class FMAudioEngine {
   private recListeners = new Set<RecordingCallback>();
   private playSessionId = 0;
 
+  private mediaHandlers: {
+    onPlay: () => void;
+    onPause: () => void;
+    onPrev: () => void;
+    onNext: () => void;
+  } | null = null;
+  private nativeListenerRegistered = false;
+
   // Recording state
   private isRecordingState = false;
   private recAbortController: AbortController | null = null;
@@ -80,6 +107,72 @@ class FMAudioEngine {
   private recStartTime = 0;
   private recTimerId: number | null = null;
   private recStation: Station | null = null;
+
+  constructor() {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (!this.isPlayingState || this.isStaticOnlyState) return;
+        if (this.ctx && this.ctx.state === 'suspended') {
+          void this.ctx.resume();
+        }
+        if (
+          this.activeMode === 'live-stream' &&
+          this.activeAudioEl &&
+          this.activeAudioEl.paused
+        ) {
+          void this.activeAudioEl.play().catch(() => {});
+        }
+      });
+    }
+  }
+
+  private getNativeBackgroundAudio(): BackgroundAudioPluginInterface | null {
+    const win = window as unknown as {
+      Capacitor?: {
+        Plugins?: {
+          BackgroundAudio?: BackgroundAudioPluginInterface;
+        };
+      };
+    };
+    return win.Capacitor?.Plugins?.BackgroundAudio ?? null;
+  }
+
+  private ensureNativeMediaListener() {
+    if (this.nativeListenerRegistered) return;
+    const plugin = this.getNativeBackgroundAudio();
+    if (!plugin || typeof plugin.addListener !== 'function') return;
+    this.nativeListenerRegistered = true;
+    void plugin.addListener('mediaAction', ({ action }) => {
+      if (!this.mediaHandlers) return;
+      if (action === 'play') this.mediaHandlers.onPlay();
+      else if (action === 'pause' || action === 'stop') this.mediaHandlers.onPause();
+      else if (action === 'prev') this.mediaHandlers.onPrev();
+      else if (action === 'next') this.mediaHandlers.onNext();
+    });
+  }
+
+  private syncNativeBackgroundService(isPlaying: boolean) {
+    const plugin = this.getNativeBackgroundAudio();
+    if (!plugin) return;
+    if (!isPlaying && !this.currentStation) {
+      void plugin.stop().catch(() => {});
+      return;
+    }
+    if (!isPlaying) {
+      void plugin.stop().catch(() => {});
+      return;
+    }
+    const station = this.currentStation;
+    if (!station) return;
+    void plugin
+      .updateState({
+        stationName: station.name,
+        frequency: `${station.frequency} MHz`,
+        showTitle: station.currentShow || station.city,
+        isPlaying,
+      })
+      .catch(() => {});
+  }
 
   subscribe(cb: StatusCallback): () => void {
     this.listeners.add(cb);
@@ -144,6 +237,11 @@ class FMAudioEngine {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
+      this.ctx.onstatechange = () => {
+        if (this.ctx && this.ctx.state === 'suspended' && this.isPlayingState) {
+          void this.ctx.resume().catch(() => {});
+        }
+      };
 
       // Remove sub-42Hz rumble so speakers deliver cleaner, louder punch
       this.highpassFilter = this.ctx.createBiquadFilter();
@@ -397,26 +495,43 @@ class FMAudioEngine {
 
     const strategies: PlaybackStrategy[] = [];
     const useProxy = this.canUseSameOriginProxy();
+    const isHttpsPage =
+      typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const hlsSupported = Hls.isSupported();
 
     for (const url of candidateUrls) {
       const hls = isHlsStreamUrl(url);
+      const isPlainHttpOnHttps = isHttpsPage && url.toLowerCase().startsWith('http://');
+
       if (useProxy) {
-        strategies.push({
-          kind: 'proxy-webaudio',
-          url: this.getProxyUrl(url, station.isTvAudio),
-        });
-        if (hls) {
+        if (hls && hlsSupported && !isPlainHttpOnHttps) {
+          // Direct CORS HLS starts in <1s with full WebAudio EQ + Boost and zero server transcoding latency
           strategies.push({ kind: 'hls-webaudio', url });
+          strategies.push({
+            kind: 'proxy-webaudio',
+            url: this.getProxyUrl(url, station.isTvAudio),
+          });
           strategies.push({ kind: 'hls-opaque', url });
         } else {
-          strategies.push({ kind: 'direct-opaque', url });
+          strategies.push({
+            kind: 'proxy-webaudio',
+            url: this.getProxyUrl(url, station.isTvAudio),
+          });
+          if (hls) {
+            strategies.push({ kind: 'hls-webaudio', url });
+            strategies.push({ kind: 'hls-opaque', url });
+          } else {
+            strategies.push({ kind: 'direct-opaque', url });
+          }
         }
       } else if (hls) {
         strategies.push({ kind: 'hls-webaudio', url });
         strategies.push({ kind: 'hls-opaque', url });
         strategies.push({ kind: 'direct-opaque', url });
       } else {
-        strategies.push({ kind: 'direct-webaudio', url });
+        if (!isKnownNoCorsAudioHost(url)) {
+          strategies.push({ kind: 'direct-webaudio', url });
+        }
         strategies.push({ kind: 'direct-opaque', url });
       }
     }
@@ -452,8 +567,8 @@ class FMAudioEngine {
 
     this.onActiveAttemptFail = failOnce;
 
-    // Timeout if a stream stalls completely during handshake
-    const timeoutMs = strategy.kind === 'proxy-webaudio' ? 19000 : 12000;
+    // Fast startup timeout so stalled streams fail over promptly
+    const timeoutMs = strategy.kind === 'proxy-webaudio' ? 16000 : 8500;
     this.attemptTimerId = window.setTimeout(() => {
       failOnce();
     }, timeoutMs);
@@ -477,9 +592,9 @@ class FMAudioEngine {
           lowLatencyMode: false,
           backBufferLength: 10,
           maxBufferLength: 20,
-          manifestLoadingTimeOut: 10000,
-          levelLoadingTimeOut: 10000,
-          fragLoadingTimeOut: 12000,
+          manifestLoadingTimeOut: 7000,
+          levelLoadingTimeOut: 7000,
+          fragLoadingTimeOut: 8500,
         });
         this.hls = hls;
 
@@ -537,6 +652,7 @@ class FMAudioEngine {
     this.isBufferingState = false;
     this.isPlayingState = false;
     this.activeMode = 'idle';
+    this.syncNativeBackgroundService(false);
     this.emit(
       'This channel stream is temporarily offline. Try another station or switch to Studio Ambient.'
     );
@@ -779,6 +895,7 @@ class FMAudioEngine {
     this.isBufferingState = false;
     this.isPlayingState = true;
     this.activeMode = 'studio-synth';
+    this.syncNativeBackgroundService(true);
     this.emit(null);
   }
 
@@ -792,7 +909,9 @@ class FMAudioEngine {
     this.stopAudioElements();
 
     this.isPlayingState = true;
+    this.ensureNativeMediaListener();
     this.updateMediaSession(station);
+    this.syncNativeBackgroundService(true);
 
     if (mode === 'studio-synth' || !station.streamUrl) {
       this.startStudioSynth(station.synthProfile);
@@ -831,6 +950,7 @@ class FMAudioEngine {
     this.stopAudioElements();
     this.stopStudioSynth();
     this.activeMode = 'idle';
+    this.syncNativeBackgroundService(false);
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'paused';
     }
@@ -1023,9 +1143,12 @@ class FMAudioEngine {
     onPrev: () => void;
     onNext: () => void;
   }) {
+    this.mediaHandlers = handlers;
+    this.ensureNativeMediaListener();
     if (!('mediaSession' in navigator)) return;
     navigator.mediaSession.setActionHandler('play', handlers.onPlay);
     navigator.mediaSession.setActionHandler('pause', handlers.onPause);
+    navigator.mediaSession.setActionHandler('stop', handlers.onPause);
     navigator.mediaSession.setActionHandler('previoustrack', handlers.onPrev);
     navigator.mediaSession.setActionHandler('nexttrack', handlers.onNext);
   }

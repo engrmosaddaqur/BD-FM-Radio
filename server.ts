@@ -55,6 +55,10 @@ function pipeHlsAudioOnly(targetUrl: string, req: express.Request, res: express.
   }
 
   ffArgs.push(
+    '-probesize',
+    '65536',
+    '-analyzeduration',
+    '2000000',
     '-reconnect',
     '1',
     '-reconnect_streamed',
