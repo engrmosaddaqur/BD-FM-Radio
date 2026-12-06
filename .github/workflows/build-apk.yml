@@ -37,21 +37,15 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK (API 35)
-        uses: android-actions/setup-android@v4
-        with:
-          packages: |
-            platforms;android-35
-            build-tools;35.0.0
-            platform-tools
-
-      - name: Ensure Android SDK permissions and licenses
+      - name: Configure built-in Android SDK (API 35)
         shell: bash
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using Android SDK at: $SDK_DIR"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          sudo chown -R "$(id -u):$(id -g)" "$SDK_DIR" || true
+          sudo mkdir -p "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
+          sudo chmod -R a+rwX "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
           SDKMANAGER=""
           for candidate in \
             "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
@@ -63,8 +57,20 @@ jobs:
             fi
           done
           if [ -n "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses || true
-            "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+            echo "Found sdkmanager: $SDKMANAGER"
+            set +e +o pipefail
+            yes | sudo env "JAVA_HOME=$JAVA_HOME" "PATH=$PATH" "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses
+            yes | sudo env "JAVA_HOME=$JAVA_HOME" "PATH=$PATH" "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+            INSTALL_STATUS=$?
+            set -e
+            sudo chmod -R a+rwX "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
+            if [ "$INSTALL_STATUS" -ne 0 ]; then
+              echo "sdkmanager exited with status $INSTALL_STATUS"
+              exit "$INSTALL_STATUS"
+            fi
+          else
+            echo "Warning: sdkmanager not found under $SDK_DIR; listing SDK dir:"
+            ls -la "$SDK_DIR" || true
           fi
 
       - name: Cache Gradle dependencies
@@ -102,7 +108,7 @@ jobs:
             gradle wrapper --gradle-version 8.11.1
           fi
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx2048m -Dfile.encoding=UTF-8"
 
       - name: Prepare downloadable APK file
         run: |
