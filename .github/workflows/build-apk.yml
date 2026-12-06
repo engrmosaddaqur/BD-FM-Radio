@@ -56,7 +56,11 @@ jobs:
               break
             fi
           done
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
           if [ -n "$SDKMANAGER" ]; then
+            chmod +x "$SDKMANAGER" || true
             echo "Found sdkmanager: $SDKMANAGER"
             set +e +o pipefail
             yes | sudo env "JAVA_HOME=$JAVA_HOME" "PATH=$PATH" "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses
@@ -128,9 +132,9 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Attach APK to GitHub Release
+    name: Publish APK to GitHub Releases
     needs: build-apk
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -141,8 +145,21 @@ jobs:
           name: SATHIL-Radio-APK
           path: release-apk
 
-      - name: Attach APK to GitHub Release
+      - name: Attach APK to Tagged Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           files: release-apk/SATHIL-Radio.apk
           generate_release_notes: true
+
+      - name: Attach APK to Latest Release (for direct mobile download)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: SATHIL Radio Latest APK
+          body: Direct Android APK download for SATHIL Radio (Bangladesh Radio & TV Audio).
+          files: release-apk/SATHIL-Radio.apk
+          make_latest: true
