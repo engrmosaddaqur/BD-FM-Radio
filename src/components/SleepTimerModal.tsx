@@ -1,4 +1,4 @@
-import { Check, Download, Moon, Smartphone, Sun, Timer, X, Zap } from 'lucide-react';
+import { Check, Moon, Smartphone, Sun, Timer, X, Zap } from 'lucide-react';
 import { AudioSourceMode, EqPreset } from '../types/radio';
 
 interface SleepTimerModalProps {
@@ -218,36 +218,6 @@ export function SleepTimerModal({
                 </>
               )}
             </button>
-          </div>
-
-          {/* Android App APK Download */}
-          <div className="pt-4 border-t border-slate-200 dark:border-white/10 flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <span className="text-sm font-medium text-slate-900 dark:text-white block">
-                Android App (APK)
-              </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400 block">
-                Install BD FM Radio on Android ·{' '}
-                <a
-                  href="https://github.com/engrmosaddaqur/STL-FM-Radio/actions/workflows/build-apk.yml"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-emerald-600 dark:text-emerald-400 hover:underline"
-                >
-                  Actions
-                </a>
-              </span>
-            </div>
-            <a
-              href="https://github.com/engrmosaddaqur/STL-FM-Radio/releases/latest/download/BD-FM-Radio.apk"
-              target="_blank"
-              rel="noopener noreferrer"
-              download="BD-FM-Radio.apk"
-              className="min-h-[44px] px-4 py-2 rounded-2xl border border-emerald-500 bg-emerald-500/15 hover:bg-emerald-500 hover:text-white text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center gap-2 shrink-0 transition-colors whitespace-nowrap"
-            >
-              <Download className="w-4 h-4" aria-hidden="true" />
-              <span>Download APK</span>
-            </a>
           </div>
 
           <div className="pt-3 border-t border-slate-200 dark:border-white/10 flex items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">

@@ -44,10 +44,12 @@ jobs:
           echo "Using Android SDK at: $SDK_DIR"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          sudo mkdir -p "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/platform-tools"
-          printf "\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n" | sudo tee "$SDK_DIR/licenses/android-sdk-license" > /dev/null
-          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n" | sudo tee "$SDK_DIR/licenses/android-sdk-preview-license" > /dev/null
-          sudo chmod -R a+rwX "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/platform-tools"
+          sudo mkdir -p "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/platform-tools" "$SDK_DIR/.temp" "$SDK_DIR/.downloadIntermediates" "$SDK_DIR/locks"
+          sudo chown "$(id -un):$(id -gn)" "$SDK_DIR"
+          sudo chown -R "$(id -un):$(id -gn)" "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/platform-tools" "$SDK_DIR/.temp" "$SDK_DIR/.downloadIntermediates" "$SDK_DIR/locks"
+          printf "\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n" > "$SDK_DIR/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n" > "$SDK_DIR/licenses/android-sdk-preview-license"
+          printf "\n33b6a2b64607f11b759f320ef9dff4ae5c47d97a\n" > "$SDK_DIR/licenses/google-gdk-license"
           SDKMANAGER=""
           for candidate in \
             "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
@@ -62,14 +64,13 @@ jobs:
             SDKMANAGER="$(find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
           fi
           if [ -n "$SDKMANAGER" ]; then
-            chmod +x "$SDKMANAGER" || true
+            chmod +x "$SDKMANAGER" 2>/dev/null || true
             echo "Found sdkmanager: $SDKMANAGER"
             set +e +o pipefail
-            yes | sudo env "JAVA_HOME=$JAVA_HOME" "PATH=$PATH" "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses
-            yes | sudo env "JAVA_HOME=$JAVA_HOME" "PATH=$PATH" "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses
+            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-35" "build-tools;35.0.0" "build-tools;34.0.0" "platform-tools"
             INSTALL_STATUS=$?
             set -e
-            sudo chmod -R a+rwX "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/platform-tools"
             if [ "$INSTALL_STATUS" -ne 0 ]; then
               echo "sdkmanager exited with status $INSTALL_STATUS"
               exit "$INSTALL_STATUS"
@@ -107,14 +108,28 @@ jobs:
         env:
           JAVA_HOME: ${{ steps.setup-java.outputs.path }}
           ORG_GRADLE_JAVA_HOME: ${{ steps.setup-java.outputs.path }}
+          GRADLE_OPTS: "-Xmx2048m -Dfile.encoding=UTF-8"
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "sdk.dir=$SDK_DIR" > local.properties
+          if [ ! -f "$SDK_DIR/platforms/android-35/android.jar" ]; then
+            echo "::error::Missing $SDK_DIR/platforms/android-35/android.jar"
+            ls -la "$SDK_DIR/platforms" || true
+            exit 1
+          fi
           if [ ! -f gradle/wrapper/gradle-wrapper.jar ] && command -v gradle >/dev/null 2>&1; then
-            gradle wrapper --gradle-version 8.11.1
+            mkdir -p /tmp/gradle-wrap
+            gradle -p /tmp/gradle-wrap wrapper --gradle-version 8.11.1
+            mkdir -p gradle/wrapper
+            cp /tmp/gradle-wrap/gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.jar
           fi
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx2048m -Dfile.encoding=UTF-8"
+          set -o pipefail
+          if ! ./gradlew assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx2048m -Dfile.encoding=UTF-8" 2>&1 | tee /tmp/gradle-build.log; then
+            ERR_TAIL="$(grep -E "FAILURE:|What went wrong:|Execution failed|Could not|ERROR:|Exception:" /tmp/gradle-build.log | head -n 12 | tr '\n' ' ' | sed 's/  */ /g')"
+            echo "::error::Gradle failed: ${ERR_TAIL:-$(tail -n 15 /tmp/gradle-build.log | tr '\n' ' ')}"
+            exit 1
+          fi
 
       - name: Prepare downloadable APK file
         run: |
