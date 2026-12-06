@@ -44,8 +44,10 @@ jobs:
           echo "Using Android SDK at: $SDK_DIR"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          sudo mkdir -p "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
-          sudo chmod -R a+rwX "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
+          sudo mkdir -p "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/platform-tools"
+          printf "\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n" | sudo tee "$SDK_DIR/licenses/android-sdk-license" > /dev/null
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n" | sudo tee "$SDK_DIR/licenses/android-sdk-preview-license" > /dev/null
+          sudo chmod -R a+rwX "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/platform-tools"
           SDKMANAGER=""
           for candidate in \
             "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
@@ -67,7 +69,7 @@ jobs:
             yes | sudo env "JAVA_HOME=$JAVA_HOME" "PATH=$PATH" "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
             INSTALL_STATUS=$?
             set -e
-            sudo chmod -R a+rwX "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
+            sudo chmod -R a+rwX "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/platform-tools"
             if [ "$INSTALL_STATUS" -ne 0 ]; then
               echo "sdkmanager exited with status $INSTALL_STATUS"
               exit "$INSTALL_STATUS"
