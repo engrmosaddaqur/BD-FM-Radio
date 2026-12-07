@@ -8,9 +8,6 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
-import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -53,38 +50,16 @@ public class RadioPlaybackService extends Service {
     private MediaSession mediaSession;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
-    private AudioManager audioManager;
-    private AudioFocusRequest audioFocusRequest;
-    private boolean pausedByTransientLoss = false;
 
     private String currentStationName = "BD FM Radio";
     private String currentFrequency = "88.0 MHz";
     private String currentShowTitle = "Live Bangladesh Broadcast";
     private boolean currentIsPlaying = false;
 
-    private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-            pausedByTransientLoss = false;
-            dispatchAction("pause");
-        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            if (currentIsPlaying) {
-                pausedByTransientLoss = true;
-                dispatchAction("pause");
-            }
-        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
-            if (pausedByTransientLoss) {
-                pausedByTransientLoss = false;
-                dispatchAction("play");
-            }
-        }
-    };
-
     @Override
     public void onCreate() {
         super.onCreate();
         createNotificationChannel();
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
         PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (powerManager != null) {
@@ -142,16 +117,19 @@ public class RadioPlaybackService extends Service {
 
         if (ACTION_TOGGLE.equals(action)) {
             dispatchAction(currentIsPlaying ? "pause" : "play");
+            ensureForeground();
             return START_STICKY;
         }
 
         if (ACTION_NEXT.equals(action)) {
             dispatchAction("next");
+            ensureForeground();
             return START_STICKY;
         }
 
         if (ACTION_PREV.equals(action)) {
             dispatchAction("prev");
+            ensureForeground();
             return START_STICKY;
         }
 
@@ -170,21 +148,23 @@ public class RadioPlaybackService extends Service {
         sIsPlaying = currentIsPlaying;
 
         if (currentIsPlaying) {
-            acquireLocksAndFocus();
+            acquireLocks();
         } else {
-            releaseLocksOnly();
+            releaseLocks();
         }
 
+        ensureForeground();
+        return START_STICKY;
+    }
+
+    private void ensureForeground() {
         updateMediaSessionState();
         Notification notification = buildNotification();
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
         } else {
             startForeground(NOTIFICATION_ID, notification);
         }
-
-        return START_STICKY;
     }
 
     private void dispatchAction(String action) {
@@ -194,7 +174,7 @@ public class RadioPlaybackService extends Service {
         }
     }
 
-    private void acquireLocksAndFocus() {
+    private void acquireLocks() {
         if (wakeLock != null && !wakeLock.isHeld()) {
             try {
                 wakeLock.acquire();
@@ -207,30 +187,9 @@ public class RadioPlaybackService extends Service {
             } catch (Exception ignored) {
             }
         }
-        if (audioManager != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (audioFocusRequest == null) {
-                    AudioAttributes attrs = new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build();
-                    audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                            .setAudioAttributes(attrs)
-                            .setOnAudioFocusChangeListener(focusChangeListener)
-                            .build();
-                }
-                audioManager.requestAudioFocus(audioFocusRequest);
-            } else {
-                audioManager.requestAudioFocus(
-                        focusChangeListener,
-                        AudioManager.STREAM_MUSIC,
-                        AudioManager.AUDIOFOCUS_GAIN
-                );
-            }
-        }
     }
 
-    private void releaseLocksOnly() {
+    private void releaseLocks() {
         if (wakeLock != null && wakeLock.isHeld()) {
             try {
                 wakeLock.release();
@@ -241,16 +200,6 @@ public class RadioPlaybackService extends Service {
             try {
                 wifiLock.release();
             } catch (Exception ignored) {
-            }
-        }
-    }
-
-    private void abandonFocus() {
-        if (audioManager != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
-                audioManager.abandonAudioFocusRequest(audioFocusRequest);
-            } else {
-                audioManager.abandonAudioFocus(focusChangeListener);
             }
         }
     }
@@ -367,8 +316,7 @@ public class RadioPlaybackService extends Service {
     private void stopPlaybackAndService() {
         sIsPlaying = false;
         currentIsPlaying = false;
-        releaseLocksOnly();
-        abandonFocus();
+        releaseLocks();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
@@ -386,8 +334,7 @@ public class RadioPlaybackService extends Service {
     @Override
     public void onDestroy() {
         sIsPlaying = false;
-        releaseLocksOnly();
-        abandonFocus();
+        releaseLocks();
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();

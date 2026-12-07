@@ -73,8 +73,8 @@ export const STATIONS: Station[] = [
     host: 'Agargaon Betar Bhaban',
     bitrate: '64 kbps MP3',
     artworkUrl: '/src/assets/images/hero_broadcast_booth_1796491162360.jpg',
-    streamUrl: 'http://as3.digitalsynapsebd.com:8582/stream',
-    fallbackStreamUrl: 'http://as1.digitalsynapsebd.com:8582/;',
+    streamUrl: 'https://stream.zeno.fm/8sn7cac604zuv',
+    fallbackStreamUrl: 'http://as3.digitalsynapsebd.com:8582/stream',
     synthProfile: 'talk-warmth',
     description:
       'Bangladesh Betar FM 90.0 MHz national news, cultural magazines, and heritage music.',
