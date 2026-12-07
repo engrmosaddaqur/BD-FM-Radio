@@ -103,12 +103,16 @@ jobs:
           fi
           npm run cap:sync
 
-      - name: Build Android Debug APK
+      - name: Build Android APK (Signed Release or Debug)
         working-directory: android
         env:
           JAVA_HOME: ${{ steps.setup-java.outputs.path }}
           ORG_GRADLE_JAVA_HOME: ${{ steps.setup-java.outputs.path }}
           GRADLE_OPTS: "-Xmx2048m -Dfile.encoding=UTF-8"
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "sdk.dir=$SDK_DIR" > local.properties
@@ -124,8 +128,17 @@ jobs:
             cp /tmp/gradle-wrap/gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.jar
           fi
           chmod +x gradlew
+          export ANDROID_VERSION_CODE=$((14 + ${GITHUB_RUN_NUMBER:-0}))
+          export ANDROID_VERSION_NAME="1.4.${GITHUB_RUN_NUMBER:-0}"
+          GRADLE_TASK="assembleDebug"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release-keystore.jks
+            export ANDROID_KEYSTORE_PATH="/tmp/release-keystore.jks"
+            export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            GRADLE_TASK="assembleRelease"
+          fi
           set -o pipefail
-          if ! ./gradlew assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx2048m -Dfile.encoding=UTF-8" 2>&1 | tee /tmp/gradle-build.log; then
+          if ! ./gradlew "$GRADLE_TASK" --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx2048m -Dfile.encoding=UTF-8" 2>&1 | tee /tmp/gradle-build.log; then
             ERR_TAIL="$(grep -E "FAILURE:|What went wrong:|Execution failed|Could not|ERROR:|Exception:" /tmp/gradle-build.log | head -n 12 | tr '\n' ' ' | sed 's/  */ /g')"
             echo "::error::Gradle failed: ${ERR_TAIL:-$(tail -n 15 /tmp/gradle-build.log | tr '\n' ' ')}"
             exit 1

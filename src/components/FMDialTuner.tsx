@@ -1,5 +1,8 @@
 import { useState } from 'react';
 import {
+  AlarmClock,
+  BookmarkPlus,
+  Car,
   Disc,
   Heart,
   Pause,
@@ -8,6 +11,7 @@ import {
   SkipForward,
   SlidersHorizontal,
   Square,
+  Timer,
   Volume2,
   VolumeX,
   Zap,
@@ -23,6 +27,11 @@ interface FMDialTunerProps {
   isPlaying: boolean;
   isBuffering: boolean;
   isStaticOnly: boolean;
+  liveTitle: string | null;
+  sleepMinutesLeft: number | null;
+  alarmEnabled: boolean;
+  alarmTime: string;
+  presets: (string | null)[];
   isFavorite: boolean;
   isRecording: boolean;
   recDurationLabel: string;
@@ -38,6 +47,9 @@ interface FMDialTunerProps {
   onVolumeChange: (val: number) => void;
   onToggleMute: () => void;
   onToggleLoudnessBoost: () => void;
+  onOpenCarMode: () => void;
+  onOpenSettings: () => void;
+  onAssignPreset: (slotIdx: number, stationId: string) => void;
 }
 
 const MIN_FREQ = 88.0;
@@ -50,6 +62,11 @@ export function FMDialTuner({
   isPlaying,
   isBuffering,
   isStaticOnly,
+  liveTitle,
+  sleepMinutesLeft,
+  alarmEnabled,
+  alarmTime,
+  presets,
   isFavorite,
   isRecording,
   recDurationLabel,
@@ -65,8 +82,12 @@ export function FMDialTuner({
   onVolumeChange,
   onToggleMute,
   onToggleLoudnessBoost,
+  onOpenCarMode,
+  onOpenSettings,
+  onAssignPreset,
 }: FMDialTunerProps) {
   const [showFineDial, setShowFineDial] = useState(false);
+  const [assigningPreset, setAssigningPreset] = useState(false);
 
   const getPercent = (freq: number) =>
     ((Math.min(MAX_FREQ, Math.max(MIN_FREQ, freq)) - MIN_FREQ) / (MAX_FREQ - MIN_FREQ)) * 100;
@@ -103,34 +124,62 @@ export function FMDialTuner({
                 {isStaticOnly ? `${dialFreq.toFixed(1)} FM Static` : activeStation.name}
               </h2>
 
-              <span
-                className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold tracking-wide ${
-                  isBuffering
-                    ? 'bg-amber-500 text-white'
-                    : isPlaying && !isStaticOnly
-                      ? 'bg-red-600 text-white'
-                      : 'bg-slate-200 text-slate-700 dark:bg-white/10 dark:text-slate-300'
-                }`}
-              >
-                {isPlaying && !isStaticOnly && !isBuffering && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-white" aria-hidden="true" />
+              <div className="flex items-center gap-1.5 shrink-0">
+                {sleepMinutesLeft !== null && (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    title="Sleep Timer active"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold tabular-nums"
+                  >
+                    <Timer className="w-3 h-3" aria-hidden="true" />
+                    <span>{sleepMinutesLeft}m</span>
+                  </button>
                 )}
-                <span>
-                  {isBuffering
-                    ? 'SYNC'
-                    : isPlaying && !isStaticOnly
-                      ? 'LIVE'
-                      : 'READY'}
+
+                {alarmEnabled && (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    title={`Wake-up Alarm set for ${alarmTime}`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-700 dark:text-amber-300 text-[10px] font-semibold tabular-nums"
+                  >
+                    <AlarmClock className="w-3 h-3" aria-hidden="true" />
+                    <span>{alarmTime}</span>
+                  </button>
+                )}
+
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold tracking-wide ${
+                    isBuffering
+                      ? 'bg-amber-500 text-white'
+                      : isPlaying && !isStaticOnly
+                        ? 'bg-red-600 text-white'
+                        : 'bg-slate-200 text-slate-700 dark:bg-white/10 dark:text-slate-300'
+                  }`}
+                >
+                  {isPlaying && !isStaticOnly && !isBuffering && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-white" aria-hidden="true" />
+                  )}
+                  <span>
+                    {isBuffering
+                      ? 'SYNC'
+                      : isPlaying && !isStaticOnly
+                        ? 'LIVE'
+                        : 'READY'}
+                  </span>
                 </span>
-              </span>
+              </div>
             </div>
 
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 tabular-nums truncate">
               {isStaticOnly
                 ? 'Between Stations'
-                : activeStation.isTvAudio
-                  ? `${activeStation.city} · ${activeStation.frequency} MHz · TV Audio`
-                  : `${activeStation.city} · ${activeStation.frequency} FM`}
+                : liveTitle
+                  ? `${activeStation.frequency} ${activeStation.isTvAudio ? 'MHz' : 'FM'} · ${liveTitle}`
+                  : activeStation.isTvAudio
+                    ? `${activeStation.city} · ${activeStation.frequency} MHz · TV Audio`
+                    : `${activeStation.city} · ${activeStation.frequency} FM`}
             </p>
 
             {/* Centered Symmetrical Waveform */}
@@ -141,9 +190,9 @@ export function FMDialTuner({
         </div>
 
         {/* Transport Controls Row */}
-        <div className="flex items-center justify-between gap-2 pt-1">
+        <div className="flex items-center justify-between gap-1.5 pt-1">
           {/* Left utilities: Record & Mute */}
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={onToggleRecord}
@@ -151,7 +200,7 @@ export function FMDialTuner({
               className={`min-h-[44px] rounded-full flex items-center justify-center transition-colors ${
                 isRecording
                   ? 'px-3 gap-1.5 bg-red-600 text-white'
-                  : 'min-w-[44px] text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10'
+                  : 'min-w-[40px] text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10'
               }`}
             >
               {isRecording ? (
@@ -170,7 +219,7 @@ export function FMDialTuner({
               type="button"
               onClick={onToggleMute}
               aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
-              className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+              className="min-h-[44px] min-w-[40px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
             >
               {isMuted || volume === 0 ? (
                 <VolumeX className="w-4 h-4 text-red-500" aria-hidden="true" />
@@ -180,8 +229,8 @@ export function FMDialTuner({
             </button>
           </div>
 
-          {/* Center Prev / Play-Pause / Next matching screenshot */}
-          <div className="flex items-center gap-3.5 sm:gap-4">
+          {/* Center Prev / Play-Pause / Next */}
+          <div className="flex items-center gap-3 sm:gap-4">
             <button
               type="button"
               onClick={() => onStepStation(-1)}
@@ -214,13 +263,13 @@ export function FMDialTuner({
             </button>
           </div>
 
-          {/* Right utilities: Favorite & Manual Dial Toggle */}
-          <div className="flex items-center gap-1">
+          {/* Right utilities: Favorite, Car Mode & Fine Dial */}
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={onToggleFavorite}
               aria-label={isFavorite ? 'Remove from favorites' : 'Add to favorites'}
-              className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+              className="min-h-[44px] min-w-[38px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
             >
               <Heart
                 className={`w-4 h-4 transition-colors ${
@@ -232,10 +281,20 @@ export function FMDialTuner({
 
             <button
               type="button"
+              onClick={onOpenCarMode}
+              aria-label="Open Car and Pocket Mode"
+              title="Car & Pocket Mode"
+              className="min-h-[44px] min-w-[38px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+            >
+              <Car className="w-4 h-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowFineDial((prev) => !prev)}
               aria-label="Toggle frequency tuner and volume"
               aria-expanded={showFineDial}
-              className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
+              className={`min-h-[44px] min-w-[38px] rounded-full flex items-center justify-center transition-colors ${
                 showFineDial
                   ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10'
@@ -244,6 +303,63 @@ export function FMDialTuner({
               <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
             </button>
           </div>
+        </div>
+
+        {/* Quick 1–6 Station Presets Bar */}
+        <div className="pt-2 border-t border-slate-200/70 dark:border-white/10 flex items-center gap-1.5">
+          <div className="grid grid-cols-6 gap-1 flex-1">
+            {presets.map((stationId, idx) => {
+              const presetStation = stationId ? stations.find((s) => s.id === stationId) : undefined;
+              const isCurrent = presetStation?.id === activeStation.id && !isStaticOnly;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => {
+                    if (assigningPreset) {
+                      onAssignPreset(idx, activeStation.id);
+                      setAssigningPreset(false);
+                    } else if (presetStation) {
+                      onSelectStation(presetStation);
+                    } else {
+                      onAssignPreset(idx, activeStation.id);
+                    }
+                  }}
+                  title={
+                    assigningPreset
+                      ? `Save ${activeStation.name} to Preset ${idx + 1}`
+                      : presetStation
+                        ? `Preset ${idx + 1}: ${presetStation.name}`
+                        : `Tap to save ${activeStation.name} to Preset ${idx + 1}`
+                  }
+                  className={`min-h-[34px] px-1 rounded-xl border text-[10px] font-mono font-semibold tabular-nums transition-all truncate ${
+                    assigningPreset
+                      ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300 animate-pulse'
+                      : isCurrent
+                        ? 'bg-emerald-500 border-emerald-500 text-white shadow-xs'
+                        : 'bg-white/70 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-emerald-500/60'
+                  }`}
+                >
+                  {presetStation ? `${idx + 1}·${presetStation.frequency}` : `P${idx + 1}`}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setAssigningPreset((prev) => !prev)}
+            aria-pressed={assigningPreset}
+            aria-label="Save current station to preset slot"
+            title={assigningPreset ? 'Cancel preset save' : 'Save current channel to a preset'}
+            className={`min-h-[34px] min-w-[34px] rounded-xl border flex items-center justify-center shrink-0 transition-colors ${
+              assigningPreset
+                ? 'bg-amber-500 border-amber-500 text-white'
+                : 'bg-white/70 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-emerald-500/50'
+            }`}
+          >
+            <BookmarkPlus className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
         </div>
 
         {/* Optional Expandable Precision Frequency Dial & Volume */}

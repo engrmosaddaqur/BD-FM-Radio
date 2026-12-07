@@ -1,4 +1,19 @@
-import { Check, Moon, Smartphone, Sun, Timer, X, Zap } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  AlarmClock,
+  BatteryCharging,
+  Check,
+  Moon,
+  RefreshCw,
+  SkipForward,
+  Smartphone,
+  Sun,
+  Timer,
+  X,
+  Zap,
+} from 'lucide-react';
+import { APP_VERSION, fmEngine } from '../audio/fmEngine';
+import { checkLatestApkRelease, UpdateCheckResult } from '../services/channelSync';
 import { AudioSourceMode, EqPreset } from '../types/radio';
 
 interface SleepTimerModalProps {
@@ -6,6 +21,12 @@ interface SleepTimerModalProps {
   onClose: () => void;
   sleepMinutesLeft: number | null;
   onSetSleepTimer: (minutes: number | null) => void;
+  alarmEnabled: boolean;
+  alarmTime: string;
+  onToggleAlarm: () => void;
+  onChangeAlarmTime: (time: string) => void;
+  autoSkipOffline: boolean;
+  onToggleAutoSkipOffline: () => void;
   audioMode: AudioSourceMode;
   onChangeAudioMode: (mode: AudioSourceMode) => void;
   eqPreset: EqPreset;
@@ -14,6 +35,7 @@ interface SleepTimerModalProps {
   onToggleLoudnessBoost: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  onSyncRemoteChannels: () => Promise<string>;
 }
 
 const TIMER_PRESETS = [
@@ -29,6 +51,12 @@ export function SleepTimerModal({
   onClose,
   sleepMinutesLeft,
   onSetSleepTimer,
+  alarmEnabled,
+  alarmTime,
+  onToggleAlarm,
+  onChangeAlarmTime,
+  autoSkipOffline,
+  onToggleAutoSkipOffline,
   audioMode,
   onChangeAudioMode,
   eqPreset,
@@ -37,8 +65,42 @@ export function SleepTimerModal({
   onToggleLoudnessBoost,
   theme,
   onToggleTheme,
+  onSyncRemoteChannels,
 }: SleepTimerModalProps) {
+  const [syncingChannels, setSyncingChannels] = useState(false);
+  const [syncNote, setSyncNote] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [isNativeAndroid] = useState(() => fmEngine.isNativeAndroidApp());
+  const [batteryUnrestricted, setBatteryUnrestricted] = useState(true);
+
+  useEffect(() => {
+    if (!isOpen || !isNativeAndroid) return;
+    void fmEngine.getBatteryOptimizationStatus().then(setBatteryUnrestricted);
+  }, [isOpen, isNativeAndroid]);
+
   if (!isOpen) return null;
+
+  const handleSyncChannels = async () => {
+    setSyncingChannels(true);
+    setSyncNote(null);
+    try {
+      const msg = await onSyncRemoteChannels();
+      setSyncNote(msg);
+    } finally {
+      setSyncingChannels(false);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await checkLatestApkRelease();
+      setUpdateInfo(res);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   return (
     <div
@@ -106,6 +168,40 @@ export function SleepTimerModal({
             </div>
           </div>
 
+          {/* Wake-Up FM Alarm */}
+          <div className="pt-4 border-t border-slate-200 dark:border-white/10 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <span className="text-sm font-medium text-slate-900 dark:text-white block">
+                Wake-Up Radio Alarm
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Auto-start active channel at set time
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                type="time"
+                value={alarmTime}
+                onChange={(e) => onChangeAlarmTime(e.target.value)}
+                aria-label="Wake-up radio alarm time"
+                className="min-h-[40px] px-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 text-xs font-mono text-slate-900 dark:text-white"
+              />
+              <button
+                type="button"
+                onClick={onToggleAlarm}
+                aria-pressed={alarmEnabled}
+                className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                  alarmEnabled
+                    ? 'bg-emerald-500 border-emerald-500 text-white'
+                    : 'bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <AlarmClock className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{alarmEnabled ? 'On' : 'Off'}</span>
+              </button>
+            </div>
+          </div>
+
           {/* Sound Quality & Loudness Boost */}
           <div className="pt-4 border-t border-slate-200 dark:border-white/10 flex items-center justify-between gap-4">
             <div className="min-w-0">
@@ -113,7 +209,7 @@ export function SleepTimerModal({
                 Loudness Boost
               </span>
               <span className="text-xs text-slate-500 dark:text-slate-400">
-                HD mastering with +8 dB safe limiter
+                HD mastering with safe peak limiter
               </span>
             </div>
             <button
@@ -128,6 +224,31 @@ export function SleepTimerModal({
             >
               <Zap className="w-3.5 h-3.5" aria-hidden="true" />
               <span>{loudnessBoost ? 'HD Boost On' : 'Standard'}</span>
+            </button>
+          </div>
+
+          {/* Auto-Skip Offline Stations */}
+          <div className="pt-4 border-t border-slate-200 dark:border-white/10 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <span className="text-sm font-medium text-slate-900 dark:text-white block">
+                Auto-Skip Offline Channels
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Jump to next live channel if a feed drops
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleAutoSkipOffline}
+              aria-pressed={autoSkipOffline}
+              className={`min-h-[40px] px-3.5 rounded-2xl border text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+                autoSkipOffline
+                  ? 'bg-emerald-500 border-emerald-500 text-white'
+                  : 'bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{autoSkipOffline ? 'On' : 'Off'}</span>
             </button>
           </div>
 
@@ -220,9 +341,89 @@ export function SleepTimerModal({
             </button>
           </div>
 
-          <div className="pt-3 border-t border-slate-200 dark:border-white/10 flex items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">
-            <Smartphone className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
-            <span>BD FM Radio · Bangladesh Live FM &amp; TV Audio</span>
+          {/* Background Battery Optimization (Android APK) */}
+          {isNativeAndroid && (
+            <div className="pt-4 border-t border-slate-200 dark:border-white/10 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-sm font-medium text-slate-900 dark:text-white block">
+                  Background Battery Mode
+                </span>
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  {batteryUnrestricted
+                    ? 'Unrestricted — steady screen-off playback'
+                    : 'Allow unrestricted battery for uninterrupted lock-screen play'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void fmEngine.requestUnrestrictedBattery().then(() => {
+                    window.setTimeout(() => {
+                      void fmEngine.getBatteryOptimizationStatus().then(setBatteryUnrestricted);
+                    }, 1200);
+                  });
+                }}
+                className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+                  batteryUnrestricted
+                    ? 'bg-emerald-500/15 border-emerald-500 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-emerald-500 border-emerald-500 text-white'
+                }`}
+              >
+                <BatteryCharging className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{batteryUnrestricted ? 'Unrestricted' : 'Allow'}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Channel Manifest Sync & App Version Check */}
+          <div className="pt-4 border-t border-slate-200 dark:border-white/10 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-sm font-medium text-slate-900 dark:text-white block">
+                  Channel List Sync
+                </span>
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  {syncNote || 'Update stream URLs without reinstalling'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSyncChannels()}
+                disabled={syncingChannels}
+                className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-emerald-500 ${syncingChannels ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Sync</span>
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 pt-2">
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
+                <Smartphone className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  BD FM Radio v{APP_VERSION}
+                  {updateInfo
+                    ? updateInfo.status === 'update-available'
+                      ? ` · v${updateInfo.latestVersion} ready`
+                      : updateInfo.status === 'up-to-date'
+                        ? ' · Up to date'
+                        : ' · Release check offline'
+                    : ''}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleCheckUpdate()}
+                disabled={checkingUpdate}
+                className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 shrink-0 disabled:opacity-50"
+              >
+                {checkingUpdate ? 'Checking...' : 'Check Version'}
+              </button>
+            </div>
           </div>
         </div>
 

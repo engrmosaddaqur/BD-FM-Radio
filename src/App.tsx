@@ -12,17 +12,23 @@ import {
   Tv,
 } from 'lucide-react';
 import { fmEngine } from './audio/fmEngine';
+import { CarModeModal } from './components/CarModeModal';
 import { FMDialTuner } from './components/FMDialTuner';
+import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { RecordingsView } from './components/RecordingsView';
 import { SleepTimerModal } from './components/SleepTimerModal';
 import { SpectrumVisualizer } from './components/SpectrumVisualizer';
 import { StationRow } from './components/StationRow';
 import { STATIONS } from './data/stations';
+import { fetchRemoteChannelUpdates, loadCachedStations } from './services/channelSync';
 import { deleteRecording, getAllRecordings } from './storage/recordingsDb';
 import { AudioSourceMode, EqPreset, RecordingItem, Station } from './types/radio';
 
 const FAVORITES_KEY = 'deshwave_favorites_v2';
 const THEME_KEY = 'deshwave_theme_v1';
+const PRESETS_KEY = 'deshwave_presets_v1';
+const RECENT_KEY = 'deshwave_recent_v1';
+const ALARM_KEY = 'deshwave_alarm_v1';
 
 const DEFAULT_FAVORITES = [
   'radio-foorti-880',
@@ -31,6 +37,15 @@ const DEFAULT_FAVORITES = [
   'tv-tsports-888',
   'tv-dbc-904',
   'tv-somoy-910',
+];
+
+const DEFAULT_PRESETS: (string | null)[] = [
+  'radio-foorti-880',
+  'radio-today-896',
+  'betar-dhaka-900',
+  'tv-jamuna-882',
+  'tv-somoy-910',
+  'tv-tsports-888',
 ];
 
 type MainTab = 'home' | 'explore' | 'favorites';
@@ -66,17 +81,21 @@ function shortenTvLabel(name: string): string {
 }
 
 export default function App() {
-  const [stations, setStations] = useState<Station[]>(STATIONS);
-  const [activeStation, setActiveStation] = useState<Station>(STATIONS[0]);
-  const [dialFreq, setDialFreq] = useState<number>(STATIONS[0].freqValue);
+  const [stations, setStations] = useState<Station[]>(() => loadCachedStations(STATIONS));
+  const [activeStation, setActiveStation] = useState<Station>(() => loadCachedStations(STATIONS)[0]);
+  const [dialFreq, setDialFreq] = useState<number>(() => loadCachedStations(STATIONS)[0].freqValue);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [isStaticOnly, setIsStaticOnly] = useState(false);
+  const [liveTitle, setLiveTitle] = useState<string | null>(null);
   const [audioPreference, setAudioPreference] = useState<AudioSourceMode>('auto');
   const [eqPreset, setEqPreset] = useState<EqPreset>('flat');
   const [volume, setVolume] = useState(95);
   const [isMuted, setIsMuted] = useState(false);
   const [loudnessBoost, setLoudnessBoost] = useState<boolean>(() => fmEngine.getLoudnessBoost());
+  const [autoSkipOffline, setAutoSkipOffline] = useState<boolean>(() =>
+    fmEngine.getAutoSkipOffline()
+  );
 
   const [activeTab, setActiveTab] = useState<MainTab>('home');
   const [broadcastMode, setBroadcastMode] = useState<BroadcastMode>('fm');
@@ -98,6 +117,55 @@ export default function App() {
     }
   });
 
+  const [presets, setPresets] = useState<(string | null)[]>(() => {
+    try {
+      const saved = localStorage.getItem(PRESETS_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as (string | null)[];
+        if (Array.isArray(parsed) && parsed.length === 6) return parsed;
+      }
+    } catch {
+      // Ignore
+    }
+    return DEFAULT_PRESETS;
+  });
+
+  const [recentlyPlayed, setRecentlyPlayed] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem(RECENT_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as string[];
+        if (Array.isArray(parsed)) return parsed.slice(0, 6);
+      }
+    } catch {
+      // Ignore
+    }
+    return [];
+  });
+
+  const [alarmEnabled, setAlarmEnabled] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(ALARM_KEY);
+      if (raw) return Boolean((JSON.parse(raw) as { enabled?: boolean }).enabled);
+    } catch {
+      // Ignore
+    }
+    return false;
+  });
+
+  const [alarmTime, setAlarmTime] = useState<string>(() => {
+    try {
+      const raw = localStorage.getItem(ALARM_KEY);
+      if (raw) {
+        const t = (JSON.parse(raw) as { time?: string }).time;
+        if (t && /^\d{2}:\d{2}$/.test(t)) return t;
+      }
+    } catch {
+      // Ignore
+    }
+    return '07:00';
+  });
+
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
@@ -108,6 +176,7 @@ export default function App() {
   });
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isCarModeOpen, setIsCarModeOpen] = useState(false);
   const [sleepMinutesLeft, setSleepMinutesLeft] = useState<number | null>(null);
   const [directoryLoading, setDirectoryLoading] = useState(false);
   const [directoryNotice, setDirectoryNotice] = useState<string | null>(null);
@@ -122,10 +191,30 @@ export default function App() {
   activeStationRef.current = activeStation;
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
+  const stationsRef = useRef(stations);
+  stationsRef.current = stations;
+  const lastAlarmFiredMinuteRef = useRef<string>('');
+  const pendingStationSwitchRef = useRef<{ id: string; until: number } | null>(null);
+
+  const pushRecent = useCallback((stationId: string) => {
+    setRecentlyPlayed((prev) => [stationId, ...prev.filter((id) => id !== stationId)].slice(0, 6));
+  }, []);
 
   useEffect(() => {
     void getAllRecordings().then((items) => setRecordings(items));
+    void fetchRemoteChannelUpdates(STATIONS).then((res) => {
+      if (res.updated && res.stations.length > 0) {
+        setStations(res.stations);
+      }
+    });
   }, []);
+
+  useEffect(() => {
+    const sorted = [...stations].sort(
+      (a, b) => a.freqValue - b.freqValue || a.name.localeCompare(b.name)
+    );
+    fmEngine.syncStationQueue(sorted);
+  }, [stations]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -150,11 +239,64 @@ export default function App() {
   }, [favorites]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(PRESETS_KEY, JSON.stringify(presets));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [presets]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECENT_KEY, JSON.stringify(recentlyPlayed));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [recentlyPlayed]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ALARM_KEY, JSON.stringify({ enabled: alarmEnabled, time: alarmTime }));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [alarmEnabled, alarmTime]);
+
+  useEffect(() => {
     const unsubAudio = fmEngine.subscribe((status) => {
+      isPlayingRef.current = status.isPlaying;
       setIsPlaying(status.isPlaying);
       setIsBuffering(status.isBuffering);
       setIsStaticOnly(status.isStaticOnly);
+      setLiveTitle(status.liveTitle);
       setAudioError(status.errorMessage);
+    });
+    const unsubNative = fmEngine.subscribeNativeSync((nativeState) => {
+      const pending = pendingStationSwitchRef.current;
+      if (pending && Date.now() < pending.until && nativeState.stationId !== pending.id) {
+        return;
+      }
+      if (pending && nativeState.stationId === pending.id) {
+        pendingStationSwitchRef.current = null;
+      }
+      if (nativeState.stationId) {
+        const matched = stationsRef.current.find((s) => s.id === nativeState.stationId);
+        if (matched && matched.id !== activeStationRef.current.id) {
+          activeStationRef.current = matched;
+          setActiveStation(matched);
+          setDialFreq(matched.freqValue);
+          setBroadcastMode(matched.isTvAudio ? 'tv' : 'fm');
+          setIsStaticOnly(false);
+          pushRecent(matched.id);
+        }
+      }
+      isPlayingRef.current = nativeState.isPlaying;
+      setIsPlaying(nativeState.isPlaying);
+      setIsBuffering(nativeState.isBuffering);
+      setLiveTitle(nativeState.liveTitle);
+      if (nativeState.errorMessage !== null) {
+        setAudioError(nativeState.errorMessage);
+      }
     });
     const unsubRec = fmEngine.subscribeRecording((rec) => {
       setIsRecording(rec.isRecording);
@@ -165,9 +307,10 @@ export default function App() {
     });
     return () => {
       unsubAudio();
+      unsubNative();
       unsubRec();
     };
-  }, []);
+  }, [pushRecent]);
 
   useEffect(() => {
     if (sleepMinutesLeft === null) return;
@@ -175,7 +318,7 @@ export default function App() {
       setSleepMinutesLeft((prev) => {
         if (prev === null) return null;
         if (prev <= 1) {
-          fmEngine.pause();
+          fmEngine.pause(true);
           return null;
         }
         return prev - 1;
@@ -184,15 +327,43 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [sleepMinutesLeft]);
 
-  const handleSelectStation = useCallback((station: Station, shouldAutoPlay = true) => {
-    fmEngine.playTuningStatic(95);
-    setActiveStation(station);
-    setDialFreq(station.freqValue);
-    setIsStaticOnly(false);
-    if (shouldAutoPlay || isPlayingRef.current) {
-      void fmEngine.playStation(station);
-    }
-  }, []);
+  useEffect(() => {
+    if (!alarmEnabled) return;
+    const checkAlarm = () => {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      const hhmm = `${hh}:${mm}`;
+      const stamp = `${now.toISOString().slice(0, 10)} ${hhmm}`;
+      if (hhmm === alarmTime && lastAlarmFiredMinuteRef.current !== stamp) {
+        lastAlarmFiredMinuteRef.current = stamp;
+        if (!isPlayingRef.current) {
+          void fmEngine.playStation(activeStationRef.current);
+        }
+      }
+    };
+    checkAlarm();
+    const id = window.setInterval(checkAlarm, 15_000);
+    return () => window.clearInterval(id);
+  }, [alarmEnabled, alarmTime]);
+
+  const handleSelectStation = useCallback(
+    (station: Station, shouldAutoPlay = true) => {
+      fmEngine.playTuningStatic(95);
+      activeStationRef.current = station;
+      setActiveStation(station);
+      setDialFreq(station.freqValue);
+      setBroadcastMode(station.isTvAudio ? 'tv' : 'fm');
+      setIsStaticOnly(false);
+      pushRecent(station.id);
+      if (shouldAutoPlay || isPlayingRef.current) {
+        pendingStationSwitchRef.current = { id: station.id, until: Date.now() + 2500 };
+        isPlayingRef.current = true;
+        void fmEngine.playStation(station);
+      }
+    },
+    [pushRecent]
+  );
 
   const handleToggleStation = useCallback(
     (station: Station) => {
@@ -219,12 +390,37 @@ export default function App() {
 
   const handleStepStation = useCallback(
     (direction: -1 | 1) => {
-      const sorted = [...stations].sort((a, b) => a.freqValue - b.freqValue);
-      const idx = sorted.findIndex((s) => s.id === activeStationRef.current.id);
-      const nextIndex = (idx + direction + sorted.length) % sorted.length;
+      const current = activeStationRef.current;
+      const targetIsTv = Boolean(current.isTvAudio);
+      const modeList = stations.filter((s) => Boolean(s.isTvAudio) === targetIsTv);
+      const cityList =
+        cityFilter === 'All Bangladesh'
+          ? modeList
+          : modeList.filter((s) =>
+              cityFilter === 'Dhaka'
+                ? s.city.toLowerCase().includes('dhaka')
+                : s.city.toLowerCase().includes('chattogram') ||
+                  s.city.toLowerCase().includes('chittagong')
+            );
+      const pool = cityList.length >= 2 && cityList.some((s) => s.id === current.id)
+        ? cityList
+        : modeList.length > 0
+          ? modeList
+          : stations;
+
+      const sorted = [...pool].sort(
+        (a, b) => a.freqValue - b.freqValue || a.name.localeCompare(b.name)
+      );
+      const idx = sorted.findIndex((s) => s.id === current.id);
+      const nextIndex =
+        idx === -1
+          ? direction === 1
+            ? 0
+            : sorted.length - 1
+          : (idx + direction + sorted.length) % sorted.length;
       handleSelectStation(sorted[nextIndex], true);
     },
-    [stations, handleSelectStation]
+    [stations, cityFilter, handleSelectStation]
   );
 
   useEffect(() => {
@@ -235,6 +431,28 @@ export default function App() {
       onNext: () => handleStepStation(1),
     });
   }, [handleStepStation]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === 'MediaTrackNext' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleStepStation(1);
+      } else if (e.key === 'MediaTrackPrevious' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleStepStation(-1);
+      } else if (e.key === 'MediaPlayPause') {
+        e.preventDefault();
+        handleTogglePlay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleStepStation, handleTogglePlay]);
 
   const handleDialChange = (newFreq: number) => {
     fmEngine.playTuningStatic(65);
@@ -313,6 +531,31 @@ export default function App() {
       fmEngine.setLoudnessBoost(next);
       return next;
     });
+  };
+
+  const handleToggleAutoSkipOffline = () => {
+    setAutoSkipOffline((prev) => {
+      const next = !prev;
+      fmEngine.setAutoSkipOffline(next);
+      return next;
+    });
+  };
+
+  const handleAssignPreset = useCallback((slotIdx: number, stationId: string) => {
+    setPresets((prev) => {
+      const next = [...prev];
+      next[slotIdx] = stationId;
+      return next;
+    });
+  }, []);
+
+  const handleSyncRemoteChannels = async (): Promise<string> => {
+    const res = await fetchRemoteChannelUpdates(STATIONS);
+    if (res.updated) {
+      setStations(res.stations);
+      return `Synced ${res.count} live BD channels`;
+    }
+    return 'Using built-in verified channel catalog';
   };
 
   const handleToggleFavorite = (stationId: string) => {
@@ -452,6 +695,14 @@ export default function App() {
     [stations, favorites]
   );
 
+  const recentStations = useMemo(
+    () =>
+      recentlyPlayed
+        .map((id) => stations.find((s) => s.id === id))
+        .filter((s): s is Station => s !== undefined && s.id !== activeStation.id),
+    [recentlyPlayed, stations, activeStation.id]
+  );
+
   const isActiveStationFav = favorites.includes(activeStation.id);
 
   return (
@@ -531,7 +782,11 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-lg lg:max-w-6xl mx-auto px-4 sm:px-6 pt-4 pb-24 lg:py-8 space-y-5">
+      <main
+        className={`flex-1 w-full max-w-lg lg:max-w-6xl mx-auto px-4 sm:px-6 pt-4 lg:py-8 space-y-5 ${
+          activeTab !== 'home' ? 'pb-40 lg:pb-28' : 'pb-24'
+        }`}
+      >
         {/* Top Segmented Mode Toggle: FM Radio | TV Channel */}
         <div className="max-w-xl mx-auto lg:mx-0">
           <div className="grid grid-cols-2 p-1 rounded-full bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 shadow-xs">
@@ -612,6 +867,11 @@ export default function App() {
                 isPlaying={isPlaying}
                 isBuffering={isBuffering}
                 isStaticOnly={isStaticOnly}
+                liveTitle={liveTitle}
+                sleepMinutesLeft={sleepMinutesLeft}
+                alarmEnabled={alarmEnabled}
+                alarmTime={alarmTime}
+                presets={presets}
                 isFavorite={isActiveStationFav}
                 isRecording={isRecording}
                 recDurationLabel={formatTimer(recDurationSec)}
@@ -627,7 +887,28 @@ export default function App() {
                 onVolumeChange={handleVolumeChange}
                 onToggleMute={handleToggleMute}
                 onToggleLoudnessBoost={handleToggleLoudnessBoost}
+                onOpenCarMode={() => setIsCarModeOpen(true)}
+                onOpenSettings={() => setIsSettingsOpen(true)}
+                onAssignPreset={handleAssignPreset}
               />
+
+              {recentStations.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0 pr-1">
+                    Recent
+                  </span>
+                  {recentStations.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => handleSelectStation(st, true)}
+                      className="min-h-[32px] px-2.5 rounded-full bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 hover:border-emerald-500/50 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      {shortenTvLabel(st.name)}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {recNotice && !isRecording && (
                 <div className="rounded-2xl bg-white dark:bg-[#0B1222] border border-emerald-500/40 px-4 py-2.5 flex items-center justify-between gap-3">
@@ -882,6 +1163,18 @@ export default function App() {
         )}
       </main>
 
+      {/* Persistent Mini-Player Bar on Explore & Favorites */}
+      {activeTab !== 'home' && (
+        <MiniPlayerBar
+          station={activeStation}
+          isPlaying={isPlaying}
+          isBuffering={isBuffering}
+          onStepStation={handleStepStation}
+          onTogglePlay={handleTogglePlay}
+          onOpenPlayer={() => setActiveTab('home')}
+        />
+      )}
+
       {/* Mobile Bottom Navigation matching screenshot: Home | Explore | Favorites */}
       <nav
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 pb-safe bg-white/95 dark:bg-[#050914]/95 backdrop-blur-md border-t border-slate-200 dark:border-white/10"
@@ -932,12 +1225,18 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Settings Sheet (Sleep Timer, EQ, Signal Source, Appearance) */}
+      {/* Settings Sheet (Sleep Timer, Alarm, EQ, Auto-Skip, Sync, Version, Appearance) */}
       <SleepTimerModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         sleepMinutesLeft={sleepMinutesLeft}
         onSetSleepTimer={(mins) => setSleepMinutesLeft(mins)}
+        alarmEnabled={alarmEnabled}
+        alarmTime={alarmTime}
+        onToggleAlarm={() => setAlarmEnabled((prev) => !prev)}
+        onChangeAlarmTime={(time) => setAlarmTime(time)}
+        autoSkipOffline={autoSkipOffline}
+        onToggleAutoSkipOffline={handleToggleAutoSkipOffline}
         audioMode={audioPreference}
         onChangeAudioMode={handleChangeAudioMode}
         eqPreset={eqPreset}
@@ -946,6 +1245,21 @@ export default function App() {
         onToggleLoudnessBoost={handleToggleLoudnessBoost}
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        onSyncRemoteChannels={handleSyncRemoteChannels}
+      />
+
+      {/* Full-Screen High-Contrast Car & Pocket Mode */}
+      <CarModeModal
+        isOpen={isCarModeOpen}
+        onClose={() => setIsCarModeOpen(false)}
+        station={activeStation}
+        isPlaying={isPlaying}
+        isBuffering={isBuffering}
+        liveTitle={liveTitle}
+        isMuted={isMuted}
+        onTogglePlay={handleTogglePlay}
+        onStepStation={handleStepStation}
+        onToggleMute={handleToggleMute}
       />
     </div>
   );

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Disc, Download, Pause, Play, Trash2 } from 'lucide-react';
+import { Disc, Download, Pause, Play, Share2, Trash2 } from 'lucide-react';
+import { fmEngine } from '../audio/fmEngine';
 import { RecordingItem } from '../types/radio';
 
 interface RecordingsViewProps {
@@ -24,6 +25,7 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const objectUrls = useMemo(() => {
@@ -84,23 +86,28 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
     setDuration(rec.durationSec);
   };
 
-  const handleDownload = (rec: RecordingItem) => {
-    const url = objectUrls.get(rec.id);
-    if (!url) return;
-    const ext = rec.mimeType.includes('webm')
-      ? 'webm'
-      : rec.mimeType.includes('aac')
-        ? 'aac'
-        : 'mp3';
-    const dateStamp = new Date(rec.createdAt).toISOString().slice(0, 10);
-    const safeName = rec.stationName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const handleSaveToDevice = async (rec: RecordingItem) => {
+    setExportNotice(null);
+    try {
+      const savedPath = await fmEngine.saveRecordingToDevice(rec);
+      if (savedPath) {
+        setExportNotice(`Saved to ${savedPath}`);
+      }
+    } catch {
+      setExportNotice('Could not export recording.');
+    }
+  };
 
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${safeName}-${rec.frequency}MHz-${dateStamp}.${ext}`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+  const handleShare = async (rec: RecordingItem) => {
+    setExportNotice(null);
+    try {
+      const shared = await fmEngine.shareRecordingItem(rec);
+      if (!shared) {
+        await handleSaveToDevice(rec);
+      }
+    } catch {
+      // User dismissed share sheet or share failed
+    }
   };
 
   if (recordings.length === 0) {
@@ -128,6 +135,12 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
 
   return (
     <div className="space-y-2.5">
+      {exportNotice && (
+        <div className="rounded-2xl bg-emerald-500/10 border border-emerald-500/35 px-4 py-2.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+          {exportNotice}
+        </div>
+      )}
+
       {recordings.map((rec) => {
         const isCurrent = playingId === rec.id;
         const progressPct =
@@ -164,12 +177,21 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
                 </div>
               </div>
 
-              <div className="flex items-center gap-1 shrink-0">
+              <div className="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => handleDownload(rec)}
-                  aria-label={`Download recording from ${rec.stationName}`}
-                  className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
+                  onClick={() => void handleShare(rec)}
+                  aria-label={`Share recording from ${rec.stationName}`}
+                  className="min-h-[44px] min-w-[40px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
+                >
+                  <Share2 className="w-4 h-4" aria-hidden="true" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleSaveToDevice(rec)}
+                  aria-label={`Save recording from ${rec.stationName} to device`}
+                  className="min-h-[44px] min-w-[40px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
                 >
                   <Download className="w-4 h-4" aria-hidden="true" />
                 </button>
@@ -184,7 +206,7 @@ export function RecordingsView({ recordings, onDelete, onGoToTuner }: Recordings
                     onDelete(rec.id);
                   }}
                   aria-label={`Delete recording from ${rec.stationName}`}
-                  className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-red-500 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
+                  className="min-h-[44px] min-w-[40px] rounded-full flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-red-500 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
                 >
                   <Trash2 className="w-4 h-4" aria-hidden="true" />
                 </button>

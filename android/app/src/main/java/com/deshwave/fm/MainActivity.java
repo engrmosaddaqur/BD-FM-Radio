@@ -4,6 +4,8 @@ import android.Manifest;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
@@ -16,6 +18,11 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(BackgroundAudioPlugin.class);
         super.onCreate(savedInstanceState);
+
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            WebSettings settings = getBridge().getWebView().getSettings();
+            settings.setMediaPlaybackRequiresUserGesture(false);
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -32,21 +39,22 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         super.onPause();
-        keepWebViewActiveIfPlaying();
+        keepWebViewActiveForSession();
     }
 
     @Override
     public void onStop() {
         super.onStop();
-        keepWebViewActiveIfPlaying();
+        keepWebViewActiveForSession();
     }
 
-    private void keepWebViewActiveIfPlaying() {
-        if (RadioPlaybackService.isActivelyPlaying()
+    private void keepWebViewActiveForSession() {
+        if (RadioPlaybackService.isSessionActive()
                 && getBridge() != null
                 && getBridge().getWebView() != null) {
-            getBridge().getWebView().onResume();
-            getBridge().getWebView().resumeTimers();
+            WebView webView = getBridge().getWebView();
+            webView.onResume();
+            webView.resumeTimers();
         }
     }
 }

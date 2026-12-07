@@ -2,11 +2,22 @@ import Hls from 'hls.js';
 import { saveRecording } from '../storage/recordingsDb';
 import { AudioSourceMode, EqPreset, RecordingItem, Station, SynthProfile } from '../types/radio';
 
+export const APP_VERSION = '1.4.0';
+
 type StatusCallback = (status: {
   isPlaying: boolean;
   isBuffering: boolean;
   isStaticOnly: boolean;
   activeMode: 'live-stream' | 'studio-synth' | 'idle';
+  liveTitle: string | null;
+  errorMessage: string | null;
+}) => void;
+
+type NativeSyncCallback = (state: {
+  stationId: string;
+  isPlaying: boolean;
+  isBuffering: boolean;
+  liveTitle: string | null;
   errorMessage: string | null;
 }) => void;
 
@@ -24,16 +35,74 @@ interface PlaybackStrategy {
 }
 
 interface BackgroundAudioPluginInterface {
-  updateState(options: {
+  playNative(options: {
+    stationId: string;
     stationName: string;
     frequency: string;
     showTitle: string;
-    isPlaying: boolean;
+    streamUrl: string;
+    fallbackStreamUrl: string;
+    isTvAudio: boolean;
+    volume: number;
+    isMuted: boolean;
+    eqPreset: EqPreset;
+    loudnessBoost: boolean;
+    autoSkipOffline: boolean;
   }): Promise<void>;
+  pauseNative(): Promise<void>;
+  setQueue(options: { queueJson: string }): Promise<void>;
+  setAudioParams(options: {
+    volume?: number;
+    isMuted?: boolean;
+    eqPreset?: EqPreset;
+    loudnessBoost?: boolean;
+    autoSkipOffline?: boolean;
+  }): Promise<void>;
+  updateState(options: {
+    stationId?: string;
+    stationName: string;
+    frequency: string;
+    showTitle: string;
+    streamUrl?: string;
+    fallbackStreamUrl?: string;
+    isTvAudio?: boolean;
+    isPlaying: boolean;
+    isBuffering?: boolean;
+  }): Promise<void>;
+  getPlaybackStatus(): Promise<{
+    stationId: string;
+    isPlaying: boolean;
+    isBuffering: boolean;
+    liveTitle: string;
+  }>;
+  getBackgroundStatus?(): Promise<{
+    ignoringBatteryOptimizations: boolean;
+  }>;
+  requestUnrestrictedBattery?(): Promise<void>;
   stop(): Promise<void>;
+  saveRecording(options: {
+    base64Data: string;
+    fileName: string;
+    mimeType: string;
+  }): Promise<{ savedPath: string }>;
+  shareRecording(options: {
+    base64Data: string;
+    fileName: string;
+    mimeType: string;
+  }): Promise<void>;
   addListener(
     eventName: 'mediaAction',
     listenerFunc: (data: { action: 'play' | 'pause' | 'prev' | 'next' | 'stop' }) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: 'nativePlaybackState',
+    listenerFunc: (data: {
+      stationId: string;
+      isPlaying: boolean;
+      isBuffering: boolean;
+      liveTitle?: string;
+      errorMessage?: string;
+    }) => void
   ): Promise<{ remove: () => Promise<void> }>;
 }
 
@@ -82,10 +151,16 @@ class FMAudioEngine {
   private volume = 0.95;
   private isMuted = false;
   private loudnessBoost = true;
+  private autoSkipOffline = true;
+  private liveTitleState: string | null = null;
+  private nativeExoActive = false;
+  private pendingNativeStationId: string | null = null;
+  private pendingNativeUntil = 0;
   private eqPreset: EqPreset = 'flat';
   private currentStation: Station | null = null;
   private sourcePreference: AudioSourceMode = 'auto';
   private listeners = new Set<StatusCallback>();
+  private nativeSyncListeners = new Set<NativeSyncCallback>();
   private recListeners = new Set<RecordingCallback>();
   private playSessionId = 0;
 
@@ -96,6 +171,12 @@ class FMAudioEngine {
     onNext: () => void;
   } | null = null;
   private nativeListenerRegistered = false;
+  private usingHardwareDirectPipeline = false;
+  private backgroundHandoffTimerId: number | null = null;
+  private stallWatchdogId: number | null = null;
+  private reconnectTimerId: number | null = null;
+  private reconnectAttempts = 0;
+  private autoSkipCount = 0;
 
   // Recording state
   private isRecordingState = false;
@@ -111,8 +192,12 @@ class FMAudioEngine {
   constructor() {
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
-        if (!this.isPlayingState || this.isStaticOnlyState) return;
-        if (this.ctx && this.ctx.state === 'suspended') {
+        if (document.visibilityState === 'visible') {
+          this.clearBackgroundHandoffTimer();
+          void this.refreshNativePlaybackStatus();
+        }
+        if (!this.isPlayingState || this.isStaticOnlyState || this.nativeExoActive) return;
+        if (this.ctx && this.ctx.state !== 'running') {
           void this.ctx.resume().catch(() => {});
         }
         if (
@@ -122,8 +207,130 @@ class FMAudioEngine {
         ) {
           void this.activeAudioEl.play().catch(() => {});
         }
+        if (document.visibilityState === 'hidden') {
+          this.scheduleBackgroundAudioCheck();
+        }
       });
     }
+  }
+
+  private async refreshNativePlaybackStatus() {
+    const plugin = this.getNativeBackgroundAudio();
+    if (!plugin || typeof plugin.getPlaybackStatus !== 'function') return;
+    try {
+      const status = await plugin.getPlaybackStatus();
+      if (!status || !status.stationId) return;
+      if (
+        this.pendingNativeStationId &&
+        Date.now() < this.pendingNativeUntil &&
+        status.stationId !== this.pendingNativeStationId
+      ) {
+        return;
+      }
+      if (this.nativeExoActive || status.isPlaying) {
+        this.isPlayingState = Boolean(status.isPlaying);
+        this.isBufferingState = Boolean(status.isBuffering);
+        this.liveTitleState = status.liveTitle?.trim() ? status.liveTitle.trim() : null;
+        this.activeMode = status.isPlaying ? 'live-stream' : 'idle';
+        this.nativeSyncListeners.forEach((cb) =>
+          cb({
+            stationId: status.stationId,
+            isPlaying: Boolean(status.isPlaying),
+            isBuffering: Boolean(status.isBuffering),
+            liveTitle: this.liveTitleState,
+            errorMessage: null,
+          })
+        );
+        this.emit(null);
+      }
+    } catch {
+      // Ignore bridge unavailability in web browser
+    }
+  }
+
+  private clearBackgroundHandoffTimer() {
+    if (this.backgroundHandoffTimerId !== null) {
+      window.clearTimeout(this.backgroundHandoffTimerId);
+      this.backgroundHandoffTimerId = null;
+    }
+  }
+
+  private clearStallWatchdog() {
+    if (this.stallWatchdogId !== null) {
+      window.clearTimeout(this.stallWatchdogId);
+      this.stallWatchdogId = null;
+    }
+  }
+
+  private clearReconnectTimer() {
+    if (this.reconnectTimerId !== null) {
+      window.clearTimeout(this.reconnectTimerId);
+      this.reconnectTimerId = null;
+    }
+  }
+
+  private scheduleBackgroundAudioCheck() {
+    this.clearBackgroundHandoffTimer();
+    if (!this.isCapacitorNative()) return;
+    this.backgroundHandoffTimerId = window.setTimeout(() => {
+      this.backgroundHandoffTimerId = null;
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden' &&
+        this.isPlayingState &&
+        !this.isStaticOnlyState &&
+        this.activeMode === 'live-stream' &&
+        !this.nativeExoActive &&
+        !this.usingHardwareDirectPipeline &&
+        this.ctx &&
+        this.ctx.state !== 'running' &&
+        this.currentStation
+      ) {
+        void this.playStation(this.currentStation, undefined, true);
+      }
+    }, 750);
+  }
+
+  private armStallWatchdog(sessionId: number, attemptId: number) {
+    this.clearStallWatchdog();
+    this.stallWatchdogId = window.setTimeout(() => {
+      this.stallWatchdogId = null;
+      if (
+        sessionId !== this.playSessionId ||
+        attemptId !== this.activeAttemptId ||
+        !this.isPlayingState ||
+        this.isStaticOnlyState
+      ) {
+        return;
+      }
+      this.scheduleLiveReconnect();
+    }, 12000);
+  }
+
+  private scheduleLiveReconnect() {
+    if (!this.isPlayingState || this.isStaticOnlyState || !this.currentStation) return;
+    if (this.reconnectAttempts >= 3) {
+      this.handleStreamFailure();
+      return;
+    }
+    const station = this.currentStation;
+    const delayMs = 1200 * (this.reconnectAttempts + 1);
+    this.reconnectAttempts += 1;
+    this.isBufferingState = true;
+    this.syncNativeBackgroundService(true, true);
+    this.emit(null);
+    this.clearReconnectTimer();
+    this.reconnectTimerId = window.setTimeout(() => {
+      this.reconnectTimerId = null;
+      if (!this.isPlayingState || this.isStaticOnlyState || this.currentStation?.id !== station.id) {
+        return;
+      }
+      const forceHardware =
+        this.isCapacitorNative() &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden';
+      void this.playStation(station, undefined, forceHardware, true);
+    }, delayMs);
   }
 
   private getNativeBackgroundAudio(): BackgroundAudioPluginInterface | null {
@@ -143,37 +350,113 @@ class FMAudioEngine {
     if (!plugin || typeof plugin.addListener !== 'function') return;
     this.nativeListenerRegistered = true;
     void plugin.addListener('mediaAction', ({ action }) => {
+      if (action === 'stop') {
+        this.pause(true);
+        return;
+      }
       if (!this.mediaHandlers) return;
       if (action === 'play') this.mediaHandlers.onPlay();
-      else if (action === 'pause' || action === 'stop') this.mediaHandlers.onPause();
+      else if (action === 'pause') this.mediaHandlers.onPause();
       else if (action === 'prev') this.mediaHandlers.onPrev();
       else if (action === 'next') this.mediaHandlers.onNext();
     });
+
+    void plugin.addListener('nativePlaybackState', (state) => {
+      if (
+        this.pendingNativeStationId &&
+        Date.now() < this.pendingNativeUntil &&
+        state.stationId !== this.pendingNativeStationId
+      ) {
+        // Ignore stale pre-switch events from the previous channel while Next/Prev is switching
+        return;
+      }
+      if (state.stationId && state.stationId === this.pendingNativeStationId) {
+        this.pendingNativeStationId = null;
+      }
+      this.nativeExoActive = true;
+      this.isPlayingState = Boolean(state.isPlaying);
+      this.isBufferingState = Boolean(state.isBuffering);
+      this.liveTitleState = state.liveTitle?.trim() ? state.liveTitle.trim() : null;
+      this.activeMode = state.isPlaying ? 'live-stream' : 'idle';
+      this.nativeSyncListeners.forEach((cb) =>
+        cb({
+          stationId: state.stationId,
+          isPlaying: Boolean(state.isPlaying),
+          isBuffering: Boolean(state.isBuffering),
+          liveTitle: this.liveTitleState,
+          errorMessage: state.errorMessage ?? null,
+        })
+      );
+      this.emit(state.errorMessage ?? null);
+    });
   }
 
-  private syncNativeBackgroundService(isPlaying: boolean) {
+  syncStationQueue(stations: Station[]) {
+    const plugin = this.getNativeBackgroundAudio();
+    if (!plugin || typeof plugin.setQueue !== 'function') return;
+    const payload = stations.map((s) => ({
+      id: s.id,
+      name: s.name,
+      frequency: s.frequency,
+      showTitle: s.currentShow || s.city,
+      streamUrl: s.streamUrl,
+      fallbackStreamUrl: s.fallbackStreamUrl ?? '',
+      isTvAudio: Boolean(s.isTvAudio),
+    }));
+    void plugin.setQueue({ queueJson: JSON.stringify(payload) }).catch(() => {});
+  }
+
+  private syncNativeAudioParams() {
+    const plugin = this.getNativeBackgroundAudio();
+    if (!plugin || typeof plugin.setAudioParams !== 'function') return;
+    void plugin
+      .setAudioParams({
+        volume: this.volume,
+        isMuted: this.isMuted,
+        eqPreset: this.eqPreset,
+        loudnessBoost: this.loudnessBoost,
+        autoSkipOffline: this.autoSkipOffline,
+      })
+      .catch(() => {});
+  }
+
+  private syncNativeBackgroundService(isPlaying: boolean, isBuffering = this.isBufferingState) {
     const plugin = this.getNativeBackgroundAudio();
     if (!plugin) return;
-    if (!isPlaying) {
-      void plugin.stop().catch(() => {});
-      return;
-    }
     const station = this.currentStation;
     if (!station) return;
     void plugin
       .updateState({
+        stationId: station.id,
         stationName: station.name,
         frequency: `${station.frequency} MHz`,
         showTitle: station.currentShow || station.city,
+        streamUrl: station.streamUrl,
+        fallbackStreamUrl: station.fallbackStreamUrl ?? '',
+        isTvAudio: Boolean(station.isTvAudio),
         isPlaying,
+        isBuffering: isPlaying && isBuffering,
       })
       .catch(() => {});
+  }
+
+  private stopNativeBackgroundService() {
+    const plugin = this.getNativeBackgroundAudio();
+    if (!plugin) return;
+    void plugin.stop().catch(() => {});
   }
 
   subscribe(cb: StatusCallback): () => void {
     this.listeners.add(cb);
     return () => {
       this.listeners.delete(cb);
+    };
+  }
+
+  subscribeNativeSync(cb: NativeSyncCallback): () => void {
+    this.nativeSyncListeners.add(cb);
+    return () => {
+      this.nativeSyncListeners.delete(cb);
     };
   }
 
@@ -190,6 +473,7 @@ class FMAudioEngine {
       isBuffering: this.isBufferingState,
       isStaticOnly: this.isStaticOnlyState,
       activeMode: this.activeMode,
+      liveTitle: this.liveTitleState,
       errorMessage,
     };
     this.listeners.forEach((cb) => cb(payload));
@@ -215,6 +499,31 @@ class FMAudioEngine {
     return window.location.hostname === 'localhost' && !window.location.port;
   }
 
+  isNativeAndroidApp(): boolean {
+    return this.isCapacitorNative() && this.getNativeBackgroundAudio() !== null;
+  }
+
+  async getBatteryOptimizationStatus(): Promise<boolean> {
+    const plugin = this.getNativeBackgroundAudio();
+    if (!this.isCapacitorNative() || !plugin?.getBackgroundStatus) return true;
+    try {
+      const res = await plugin.getBackgroundStatus();
+      return Boolean(res?.ignoringBatteryOptimizations);
+    } catch {
+      return true;
+    }
+  }
+
+  async requestUnrestrictedBattery(): Promise<void> {
+    const plugin = this.getNativeBackgroundAudio();
+    if (!this.isCapacitorNative() || !plugin?.requestUnrestrictedBattery) return;
+    try {
+      await plugin.requestUnrestrictedBattery();
+    } catch {
+      // Ignore if OEM blocks settings intent
+    }
+  }
+
   private canUseSameOriginProxy(): boolean {
     if (this.isCapacitorNative()) return false;
     const proto = window.location.protocol;
@@ -234,8 +543,11 @@ class FMAudioEngine {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.ctx.onstatechange = () => {
-        if (this.ctx && this.ctx.state === 'suspended' && this.isPlayingState) {
+        if (this.ctx && this.ctx.state !== 'running' && this.isPlayingState) {
           void this.ctx.resume().catch(() => {});
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            this.scheduleBackgroundAudioCheck();
+          }
         }
       };
 
@@ -348,6 +660,7 @@ class FMAudioEngine {
   setEqPreset(preset: EqPreset) {
     this.eqPreset = preset;
     this.applyEqValues(preset);
+    this.syncNativeAudioParams();
   }
 
   setLoudnessBoost(enabled: boolean) {
@@ -356,10 +669,20 @@ class FMAudioEngine {
       this.preampGain.gain.setTargetAtTime(enabled ? 2.4 : 1.0, this.ctx.currentTime, 0.03);
     }
     this.setVolume(this.volume);
+    this.syncNativeAudioParams();
   }
 
   getLoudnessBoost(): boolean {
     return this.loudnessBoost;
+  }
+
+  setAutoSkipOffline(enabled: boolean) {
+    this.autoSkipOffline = enabled;
+    this.syncNativeAudioParams();
+  }
+
+  getAutoSkipOffline(): boolean {
+    return this.autoSkipOffline;
   }
 
   private clearAttemptTimer() {
@@ -388,21 +711,39 @@ class FMAudioEngine {
       el.addEventListener('playing', () => {
         if (!this.isEventValidForElement(el)) return;
         this.clearAttemptTimer();
+        this.clearStallWatchdog();
+        this.reconnectAttempts = 0;
+        this.autoSkipCount = 0;
         this.isBufferingState = false;
         this.activeMode = 'live-stream';
+        this.syncNativeBackgroundService(true, false);
         this.emit(null);
       });
 
       el.addEventListener('waiting', () => {
         if (!this.isEventValidForElement(el) || this.activeMode !== 'live-stream') return;
         this.isBufferingState = true;
+        this.syncNativeBackgroundService(true, true);
+        this.armStallWatchdog(this.playSessionId, this.activeAttemptId);
         this.emit(null);
+      });
+
+      el.addEventListener('stalled', () => {
+        if (!this.isEventValidForElement(el) || this.activeMode !== 'live-stream') return;
+        this.armStallWatchdog(this.playSessionId, this.activeAttemptId);
+      });
+
+      el.addEventListener('ended', () => {
+        if (!this.isEventValidForElement(el) || this.activeMode !== 'live-stream') return;
+        this.scheduleLiveReconnect();
       });
 
       el.addEventListener('canplay', () => {
         if (!this.isEventValidForElement(el) || this.activeMode !== 'live-stream') return;
         this.clearAttemptTimer();
+        this.clearStallWatchdog();
         this.isBufferingState = false;
+        this.syncNativeBackgroundService(true, false);
         this.emit(null);
       });
 
@@ -442,21 +783,39 @@ class FMAudioEngine {
       el.addEventListener('playing', () => {
         if (!this.isEventValidForElement(el)) return;
         this.clearAttemptTimer();
+        this.clearStallWatchdog();
+        this.reconnectAttempts = 0;
+        this.autoSkipCount = 0;
         this.isBufferingState = false;
         this.activeMode = 'live-stream';
+        this.syncNativeBackgroundService(true, false);
         this.emit(null);
       });
 
       el.addEventListener('waiting', () => {
         if (!this.isEventValidForElement(el) || this.activeMode !== 'live-stream') return;
         this.isBufferingState = true;
+        this.syncNativeBackgroundService(true, true);
+        this.armStallWatchdog(this.playSessionId, this.activeAttemptId);
         this.emit(null);
+      });
+
+      el.addEventListener('stalled', () => {
+        if (!this.isEventValidForElement(el) || this.activeMode !== 'live-stream') return;
+        this.armStallWatchdog(this.playSessionId, this.activeAttemptId);
+      });
+
+      el.addEventListener('ended', () => {
+        if (!this.isEventValidForElement(el) || this.activeMode !== 'live-stream') return;
+        this.scheduleLiveReconnect();
       });
 
       el.addEventListener('canplay', () => {
         if (!this.isEventValidForElement(el) || this.activeMode !== 'live-stream') return;
         this.clearAttemptTimer();
+        this.clearStallWatchdog();
         this.isBufferingState = false;
+        this.syncNativeBackgroundService(true, false);
         this.emit(null);
       });
 
@@ -568,6 +927,7 @@ class FMAudioEngine {
         targetEl.muted = this.isMuted;
       }
 
+      this.usingHardwareDirectPipeline = strategy.kind === 'hls-opaque';
       targetEl.dataset.attemptId = String(attemptId);
       this.activeAudioEl = targetEl;
 
@@ -626,6 +986,7 @@ class FMAudioEngine {
       targetEl.muted = this.isMuted;
     }
 
+    this.usingHardwareDirectPipeline = strategy.kind === 'direct-opaque';
     targetEl.dataset.attemptId = String(attemptId);
     this.activeAudioEl = targetEl;
     targetEl.src = strategy.url;
@@ -635,16 +996,33 @@ class FMAudioEngine {
 
   private handleStreamFailure() {
     this.stopAudioElements();
+    if (this.autoSkipOffline && this.mediaHandlers?.onNext && this.autoSkipCount < 3) {
+      this.autoSkipCount += 1;
+      this.emit('Channel offline — tuning next available station...');
+      window.setTimeout(() => {
+        if (this.isPlayingState) {
+          this.mediaHandlers?.onNext();
+        }
+      }, 450);
+      return;
+    }
+    this.autoSkipCount = 0;
     this.isBufferingState = false;
     this.isPlayingState = false;
     this.activeMode = 'idle';
-    this.syncNativeBackgroundService(false);
+    this.syncNativeBackgroundService(false, false);
     this.emit(
       'This channel stream is temporarily offline. Try another station or switch to Studio Ambient.'
     );
   }
 
   playTuningStatic(durationMs = 110) {
+    if (this.isCapacitorNative() && this.sourcePreference !== 'studio-synth') {
+      return;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
     try {
       const ctx = this.ensureContext();
       if (!this.masterGain) return;
@@ -751,6 +1129,8 @@ class FMAudioEngine {
 
   private stopAudioElements() {
     this.clearAttemptTimer();
+    this.clearStallWatchdog();
+    this.usingHardwareDirectPipeline = false;
     this.activeAudioEl = null;
     this.onActiveAttemptFail = null;
 
@@ -885,11 +1265,22 @@ class FMAudioEngine {
     this.emit(null);
   }
 
-  async playStation(station: Station, modeOverride?: AudioSourceMode) {
+  async playStation(
+    station: Station,
+    modeOverride?: AudioSourceMode,
+    forceHardware = false,
+    preserveReconnectCount = false
+  ) {
     const sessionId = ++this.playSessionId;
     const mode = modeOverride ?? this.sourcePreference;
     this.currentStation = station;
     this.isStaticOnlyState = false;
+    this.liveTitleState = null;
+    this.clearBackgroundHandoffTimer();
+    this.clearReconnectTimer();
+    if (!preserveReconnectCount) {
+      this.reconnectAttempts = 0;
+    }
     this.stopStaticBed();
     this.stopStudioSynth();
     this.stopAudioElements();
@@ -897,23 +1288,67 @@ class FMAudioEngine {
     this.isPlayingState = true;
     this.ensureNativeMediaListener();
     this.updateMediaSession(station);
-    this.syncNativeBackgroundService(true);
 
     if (mode === 'studio-synth' || !station.streamUrl) {
+      this.nativeExoActive = false;
       this.startStudioSynth(station.synthProfile);
       return;
     }
 
-    this.isBufferingState = true;
-    this.activeMode = 'live-stream';
-    this.emit(null);
-
-    const ctxRunning = await this.ensureRunningContext();
-    if (sessionId !== this.playSessionId || !this.isPlayingState || this.isStaticOnlyState) {
-      return;
+    // On Capacitor Android APK, use native Media3 ExoPlayer inside RadioPlaybackService
+    // for rock-solid background/lock-screen playback, hardware audio focus, ICY metadata, and EQ.
+    const nativePlugin = this.getNativeBackgroundAudio();
+    if (this.isCapacitorNative() && nativePlugin && typeof nativePlugin.playNative === 'function') {
+      this.nativeExoActive = true;
+      this.pendingNativeStationId = station.id;
+      this.pendingNativeUntil = Date.now() + 2500;
+      this.isBufferingState = true;
+      this.activeMode = 'live-stream';
+      this.emit(null);
+      try {
+        await nativePlugin.playNative({
+          stationId: station.id,
+          stationName: station.name,
+          frequency: `${station.frequency} MHz`,
+          showTitle: station.currentShow || station.city,
+          streamUrl: station.streamUrl,
+          fallbackStreamUrl: station.fallbackStreamUrl ?? '',
+          isTvAudio: Boolean(station.isTvAudio),
+          volume: this.volume,
+          isMuted: this.isMuted,
+          eqPreset: this.eqPreset,
+          loudnessBoost: this.loudnessBoost,
+          autoSkipOffline: this.autoSkipOffline,
+        });
+        return;
+      } catch {
+        // Fallback cleanly to WebView audio if native call ever rejects
+        this.nativeExoActive = false;
+        this.pendingNativeStationId = null;
+      }
     }
 
-    const strategies = this.buildStrategies(station, ctxRunning || !this.isCapacitorNative());
+    this.nativeExoActive = false;
+    this.isBufferingState = true;
+    this.activeMode = 'live-stream';
+    this.syncNativeBackgroundService(true, true);
+    this.emit(null);
+
+    const isNativeHidden =
+      this.isCapacitorNative() &&
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'hidden';
+
+    let canUseWebAudio = !forceHardware && !isNativeHidden;
+    if (canUseWebAudio) {
+      const ctxRunning = await this.ensureRunningContext();
+      if (sessionId !== this.playSessionId || !this.isPlayingState || this.isStaticOnlyState) {
+        return;
+      }
+      canUseWebAudio = ctxRunning || !this.isCapacitorNative();
+    }
+
+    const strategies = this.buildStrategies(station, canUseWebAudio);
     let idx = 0;
 
     const tryNext = () => {
@@ -931,16 +1366,34 @@ class FMAudioEngine {
     tryNext();
   }
 
-  pause() {
+  pause(stopService = false) {
     this.playSessionId++;
+    this.pendingNativeStationId = null;
+    this.clearBackgroundHandoffTimer();
+    this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
+    this.autoSkipCount = 0;
     this.isPlayingState = false;
     this.isBufferingState = false;
     this.isStaticOnlyState = false;
+    this.liveTitleState = null;
     this.stopStaticBed();
     this.stopAudioElements();
     this.stopStudioSynth();
     this.activeMode = 'idle';
-    this.syncNativeBackgroundService(false);
+    if (stopService) {
+      this.nativeExoActive = false;
+      this.stopNativeBackgroundService();
+    } else if (this.nativeExoActive) {
+      const plugin = this.getNativeBackgroundAudio();
+      if (plugin && typeof plugin.pauseNative === 'function') {
+        void plugin.pauseNative().catch(() => {});
+      } else {
+        this.syncNativeBackgroundService(false, false);
+      }
+    } else {
+      this.syncNativeBackgroundService(false, false);
+    }
     if (!this.isCapacitorNative() && 'mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'paused';
     }
@@ -960,11 +1413,92 @@ class FMAudioEngine {
       this.fallbackDirectAudioEl.volume = this.volume;
       this.fallbackDirectAudioEl.muted = this.isMuted;
     }
+    this.syncNativeAudioParams();
   }
 
   setMuted(muted: boolean) {
     this.isMuted = muted;
     this.setVolume(this.volume);
+  }
+
+  async saveRecordingToDevice(rec: RecordingItem): Promise<string | null> {
+    const ext = rec.mimeType.includes('webm')
+      ? 'webm'
+      : rec.mimeType.includes('aac')
+        ? 'aac'
+        : 'mp3';
+    const dateStamp = new Date(rec.createdAt).toISOString().slice(0, 10);
+    const safeName = rec.stationName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const fileName = `${safeName}-${rec.frequency}MHz-${dateStamp}.${ext}`;
+
+    const plugin = this.getNativeBackgroundAudio();
+    if (this.isCapacitorNative() && plugin && typeof plugin.saveRecording === 'function') {
+      const base64Data = await this.blobToBase64(rec.blob);
+      const res = await plugin.saveRecording({
+        base64Data,
+        fileName,
+        mimeType: rec.mimeType || 'audio/mpeg',
+      });
+      return res.savedPath;
+    }
+
+    const url = URL.createObjectURL(rec.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    return fileName;
+  }
+
+  async shareRecordingItem(rec: RecordingItem): Promise<boolean> {
+    const ext = rec.mimeType.includes('webm')
+      ? 'webm'
+      : rec.mimeType.includes('aac')
+        ? 'aac'
+        : 'mp3';
+    const dateStamp = new Date(rec.createdAt).toISOString().slice(0, 10);
+    const safeName = rec.stationName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const fileName = `${safeName}-${rec.frequency}MHz-${dateStamp}.${ext}`;
+
+    const plugin = this.getNativeBackgroundAudio();
+    if (this.isCapacitorNative() && plugin && typeof plugin.shareRecording === 'function') {
+      const base64Data = await this.blobToBase64(rec.blob);
+      await plugin.shareRecording({
+        base64Data,
+        fileName,
+        mimeType: rec.mimeType || 'audio/mpeg',
+      });
+      return true;
+    }
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      const file = new File([rec.blob], fileName, { type: rec.mimeType || 'audio/mpeg' });
+      if (navigator.canShare?.({ files: [file] })) {
+        await navigator.share({
+          title: `${rec.stationName} (${rec.frequency} MHz)`,
+          text: 'Recorded with BD FM Radio',
+          files: [file],
+        });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private blobToBase64(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = res.indexOf(',');
+        resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error('Failed to encode recording'));
+      reader.readAsDataURL(blob);
+    });
   }
 
   setSourcePreference(mode: AudioSourceMode) {
