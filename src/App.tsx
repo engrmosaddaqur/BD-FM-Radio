@@ -10,6 +10,7 @@ import {
   Search,
   Settings,
   Tv,
+  Youtube,
 } from 'lucide-react';
 import { fmEngine } from './audio/fmEngine';
 import { CarModeModal } from './components/CarModeModal';
@@ -19,10 +20,28 @@ import { RecordingsView } from './components/RecordingsView';
 import { SleepTimerModal } from './components/SleepTimerModal';
 import { SpectrumVisualizer } from './components/SpectrumVisualizer';
 import { StationRow } from './components/StationRow';
+import { YouTubeAddCard } from './components/YouTubeAddCard';
+import { YouTubePlaylistDeck } from './components/YouTubePlaylistDeck';
 import { STATIONS } from './data/stations';
 import { fetchRemoteChannelUpdates, loadCachedStations } from './services/channelSync';
+import {
+  FetchedYouTubePlaylist,
+  loadCustomYouTubeStations,
+  loadYouTubePlaylists,
+  playlistTrackToStation,
+  saveCustomYouTubeStations,
+  saveYouTubePlaylists,
+  stationToYouTubeTrack,
+} from './services/youtubeService';
 import { deleteRecording, getAllRecordings } from './storage/recordingsDb';
-import { AudioSourceMode, EqPreset, RecordingItem, Station } from './types/radio';
+import {
+  AudioSourceMode,
+  EqPreset,
+  RecordingItem,
+  Station,
+  YouTubePlaylist,
+  YouTubeTrack,
+} from './types/radio';
 
 const FAVORITES_KEY = 'deshwave_favorites_v2';
 const THEME_KEY = 'deshwave_theme_v1';
@@ -49,7 +68,7 @@ const DEFAULT_PRESETS: (string | null)[] = [
 ];
 
 type MainTab = 'home' | 'explore' | 'favorites';
-type BroadcastMode = 'fm' | 'tv';
+type BroadcastMode = 'fm' | 'tv' | 'youtube';
 type CityFilter = 'All Bangladesh' | 'Dhaka' | 'Chattogram';
 type FavoritesSubTab = 'channels' | 'recordings';
 
@@ -80,8 +99,17 @@ function shortenTvLabel(name: string): string {
     .trim();
 }
 
+function getStationBroadcastMode(station: Station): BroadcastMode {
+  if (station.isYouTube) return 'youtube';
+  if (station.isTvAudio) return 'tv';
+  return 'fm';
+}
+
 export default function App() {
-  const [stations, setStations] = useState<Station[]>(() => loadCachedStations(STATIONS));
+  const [stations, setStations] = useState<Station[]>(() => [
+    ...loadCachedStations(STATIONS),
+    ...loadCustomYouTubeStations(),
+  ]);
   const [activeStation, setActiveStation] = useState<Station>(() => loadCachedStations(STATIONS)[0]);
   const [dialFreq, setDialFreq] = useState<number>(() => loadCachedStations(STATIONS)[0].freqValue);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -104,7 +132,10 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
 
   const [favorites, setFavorites] = useState<string[]>(() => {
-    const validIds = new Set(STATIONS.map((s) => s.id));
+    const validIds = new Set([
+      ...STATIONS.map((s) => s.id),
+      ...loadCustomYouTubeStations().map((s) => s.id),
+    ]);
     try {
       const saved = localStorage.getItem(FAVORITES_KEY);
       if (saved) {
@@ -187,12 +218,24 @@ export default function App() {
   const [recDurationSec, setRecDurationSec] = useState(0);
   const [recNotice, setRecNotice] = useState<string | null>(null);
 
+  const [playlists, setPlaylists] = useState<YouTubePlaylist[]>(() => loadYouTubePlaylists());
+  const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null);
+  const [activePlaylistIndex, setActivePlaylistIndex] = useState<number>(0);
+  const [playlistNotice, setPlaylistNotice] = useState<string | null>(null);
+
   const activeStationRef = useRef(activeStation);
   activeStationRef.current = activeStation;
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
+  const playlistsRef = useRef(playlists);
+  playlistsRef.current = playlists;
+  const activePlaylistIdRef = useRef(activePlaylistId);
+  activePlaylistIdRef.current = activePlaylistId;
+  const activePlaylistIndexRef = useRef(activePlaylistIndex);
+  activePlaylistIndexRef.current = activePlaylistIndex;
+  const shuffleOrderRef = useRef<{ playlistId: string; order: number[] } | null>(null);
   const lastAlarmFiredMinuteRef = useRef<string>('');
   const pendingStationSwitchRef = useRef<{ id: string; until: number } | null>(null);
 
@@ -204,7 +247,11 @@ export default function App() {
     void getAllRecordings().then((items) => setRecordings(items));
     void fetchRemoteChannelUpdates(STATIONS).then((res) => {
       if (res.updated && res.stations.length > 0) {
-        setStations(res.stations);
+        setStations((prev) => {
+          const remoteIds = new Set(res.stations.map((s) => s.id));
+          const customYt = prev.filter((s) => s.isCustomYouTube && !remoteIds.has(s.id));
+          return [...res.stations, ...customYt];
+        });
       }
     });
   }, []);
@@ -215,6 +262,10 @@ export default function App() {
     );
     fmEngine.syncStationQueue(sorted);
   }, [stations]);
+
+  useEffect(() => {
+    saveYouTubePlaylists(playlists);
+  }, [playlists]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -280,14 +331,39 @@ export default function App() {
         pendingStationSwitchRef.current = null;
       }
       if (nativeState.stationId) {
-        const matched = stationsRef.current.find((s) => s.id === nativeState.stationId);
-        if (matched && matched.id !== activeStationRef.current.id) {
-          activeStationRef.current = matched;
-          setActiveStation(matched);
-          setDialFreq(matched.freqValue);
-          setBroadcastMode(matched.isTvAudio ? 'tv' : 'fm');
-          setIsStaticOnly(false);
-          pushRecent(matched.id);
+        if (nativeState.stationId.startsWith('yt-pl-')) {
+          for (const pl of playlistsRef.current) {
+            const idx = pl.tracks.findIndex(
+              (t, i) => playlistTrackToStation(t, pl, i).id === nativeState.stationId
+            );
+            if (idx !== -1) {
+              const matched = playlistTrackToStation(pl.tracks[idx], pl, idx);
+              activePlaylistIdRef.current = pl.id;
+              activePlaylistIndexRef.current = idx;
+              setActivePlaylistId(pl.id);
+              setActivePlaylistIndex(idx);
+              if (matched.id !== activeStationRef.current.id) {
+                activeStationRef.current = matched;
+                setActiveStation(matched);
+                setDialFreq(matched.freqValue);
+                setBroadcastMode('youtube');
+                setIsStaticOnly(false);
+              }
+              break;
+            }
+          }
+        } else {
+          const matched = stationsRef.current.find((s) => s.id === nativeState.stationId);
+          if (matched && matched.id !== activeStationRef.current.id) {
+            activePlaylistIdRef.current = null;
+            setActivePlaylistId(null);
+            activeStationRef.current = matched;
+            setActiveStation(matched);
+            setDialFreq(matched.freqValue);
+            setBroadcastMode(getStationBroadcastMode(matched));
+            setIsStaticOnly(false);
+            pushRecent(matched.id);
+          }
         }
       }
       isPlayingRef.current = nativeState.isPlaying;
@@ -347,13 +423,71 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [alarmEnabled, alarmTime]);
 
+  const getPlaylistOrder = useCallback((pl: YouTubePlaylist, pinnedIndex?: number): number[] => {
+    const n = pl.tracks.length;
+    if (n === 0) return [];
+    if (!pl.shuffle) {
+      return Array.from({ length: n }, (_, i) => i);
+    }
+    const existing = shuffleOrderRef.current;
+    if (
+      existing &&
+      existing.playlistId === pl.id &&
+      existing.order.length === n &&
+      existing.order.every((v) => v >= 0 && v < n)
+    ) {
+      return existing.order;
+    }
+    const indices = Array.from({ length: n }, (_, i) => i);
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [indices[i], indices[j]] = [indices[j], indices[i]];
+    }
+    if (typeof pinnedIndex === 'number' && pinnedIndex >= 0 && pinnedIndex < n) {
+      const pos = indices.indexOf(pinnedIndex);
+      if (pos > 0) {
+        [indices[0], indices[pos]] = [indices[pos], indices[0]];
+      }
+    }
+    shuffleOrderRef.current = { playlistId: pl.id, order: indices };
+    return indices;
+  }, []);
+
+  const handlePlayPlaylistTrack = useCallback(
+    (pl: YouTubePlaylist, trackIndex: number) => {
+      if (!pl.tracks[trackIndex]) return;
+      const order = getPlaylistOrder(pl, trackIndex);
+      const station = playlistTrackToStation(pl.tracks[trackIndex], pl, trackIndex);
+      const nativeStations = order.map((idx) => playlistTrackToStation(pl.tracks[idx], pl, idx));
+      fmEngine.syncYouTubePlaylistToNative(nativeStations, pl.repeat ?? 'all');
+
+      activePlaylistIdRef.current = pl.id;
+      activePlaylistIndexRef.current = trackIndex;
+      setActivePlaylistId(pl.id);
+      setActivePlaylistIndex(trackIndex);
+
+      activeStationRef.current = station;
+      setActiveStation(station);
+      setDialFreq(station.freqValue);
+      setBroadcastMode('youtube');
+      setIsStaticOnly(false);
+
+      pendingStationSwitchRef.current = { id: station.id, until: Date.now() + 2500 };
+      isPlayingRef.current = true;
+      void fmEngine.playStation(station);
+    },
+    [getPlaylistOrder]
+  );
+
   const handleSelectStation = useCallback(
     (station: Station, shouldAutoPlay = true) => {
+      activePlaylistIdRef.current = null;
+      setActivePlaylistId(null);
       fmEngine.playTuningStatic(95);
       activeStationRef.current = station;
       setActiveStation(station);
       setDialFreq(station.freqValue);
-      setBroadcastMode(station.isTvAudio ? 'tv' : 'fm');
+      setBroadcastMode(getStationBroadcastMode(station));
       setIsStaticOnly(false);
       pushRecent(station.id);
       if (shouldAutoPlay || isPlayingRef.current) {
@@ -391,10 +525,23 @@ export default function App() {
   const handleStepStation = useCallback(
     (direction: -1 | 1) => {
       const current = activeStationRef.current;
-      const targetIsTv = Boolean(current.isTvAudio);
-      const modeList = stations.filter((s) => Boolean(s.isTvAudio) === targetIsTv);
+      const plId = activePlaylistIdRef.current;
+      if (plId && current.playlistTrackLabel) {
+        const pl = playlistsRef.current.find((p) => p.id === plId);
+        if (pl && pl.tracks.length > 0) {
+          const order = getPlaylistOrder(pl, activePlaylistIndexRef.current);
+          const pos = order.indexOf(activePlaylistIndexRef.current);
+          const safePos = pos === -1 ? 0 : pos;
+          const nextOrderPos = (safePos + direction + order.length) % order.length;
+          handlePlayPlaylistTrack(pl, order[nextOrderPos]);
+          return;
+        }
+      }
+
+      const targetMode = getStationBroadcastMode(current);
+      const modeList = stations.filter((s) => getStationBroadcastMode(s) === targetMode);
       const cityList =
-        cityFilter === 'All Bangladesh'
+        targetMode === 'youtube' || cityFilter === 'All Bangladesh'
           ? modeList
           : modeList.filter((s) =>
               cityFilter === 'Dhaka'
@@ -420,8 +567,34 @@ export default function App() {
           : (idx + direction + sorted.length) % sorted.length;
       handleSelectStation(sorted[nextIndex], true);
     },
-    [stations, cityFilter, handleSelectStation]
+    [stations, cityFilter, handleSelectStation, getPlaylistOrder, handlePlayPlaylistTrack]
   );
+
+  const handleTrackEnded = useCallback(() => {
+    const current = activeStationRef.current;
+    const plId = activePlaylistIdRef.current;
+    if (plId && current.playlistTrackLabel) {
+      const pl = playlistsRef.current.find((p) => p.id === plId);
+      if (pl && pl.tracks.length > 0) {
+        const rep = pl.repeat ?? 'all';
+        if (rep === 'one') {
+          handlePlayPlaylistTrack(pl, activePlaylistIndexRef.current);
+          return;
+        }
+        const order = getPlaylistOrder(pl, activePlaylistIndexRef.current);
+        const pos = order.indexOf(activePlaylistIndexRef.current);
+        const safePos = pos === -1 ? 0 : pos;
+        if (rep === 'off' && safePos >= order.length - 1) {
+          fmEngine.pause();
+          return;
+        }
+        const nextPos = (safePos + 1) % order.length;
+        handlePlayPlaylistTrack(pl, order[nextPos]);
+        return;
+      }
+    }
+    handleStepStation(1);
+  }, [getPlaylistOrder, handlePlayPlaylistTrack, handleStepStation]);
 
   useEffect(() => {
     fmEngine.registerMediaSessionHandlers({
@@ -429,8 +602,9 @@ export default function App() {
       onPause: () => fmEngine.pause(),
       onPrev: () => handleStepStation(-1),
       onNext: () => handleStepStation(1),
+      onTrackEnded: handleTrackEnded,
     });
-  }, [handleStepStation]);
+  }, [handleStepStation, handleTrackEnded]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -552,11 +726,252 @@ export default function App() {
   const handleSyncRemoteChannels = async (): Promise<string> => {
     const res = await fetchRemoteChannelUpdates(STATIONS);
     if (res.updated) {
-      setStations(res.stations);
+      setStations((prev) => {
+        const remoteIds = new Set(res.stations.map((s) => s.id));
+        const customYt = prev.filter((s) => s.isCustomYouTube && !remoteIds.has(s.id));
+        return [...res.stations, ...customYt];
+      });
       return `Synced ${res.count} live BD channels`;
     }
     return 'Using built-in verified channel catalog';
   };
+
+  const handleAddYouTubeStation = useCallback(
+    (newStation: Station) => {
+      setStations((prev) => {
+        const existing = prev.find(
+          (s) =>
+            s.id === newStation.id ||
+            (s.isYouTube &&
+              newStation.youtubeVideoId &&
+              s.youtubeVideoId === newStation.youtubeVideoId)
+        );
+        if (existing) return prev;
+        const next = [newStation, ...prev];
+        saveCustomYouTubeStations(next.filter((s) => s.isCustomYouTube));
+        return next;
+      });
+      handleSelectStation(newStation, true);
+    },
+    [handleSelectStation]
+  );
+
+  const handleDeleteCustomYouTube = useCallback((stationId: string) => {
+    setStations((prev) => {
+      const next = prev.filter((s) => s.id !== stationId);
+      saveCustomYouTubeStations(next.filter((s) => s.isCustomYouTube));
+      return next;
+    });
+    setFavorites((prev) => prev.filter((id) => id !== stationId));
+    if (activeStationRef.current.id === stationId) {
+      const nextYt = stationsRef.current.find((s) => s.isYouTube && s.id !== stationId);
+      const fallback = nextYt || stationsRef.current[0];
+      if (fallback) {
+        if (isPlayingRef.current) {
+          handleSelectStation(fallback, true);
+        } else {
+          activeStationRef.current = fallback;
+          setActiveStation(fallback);
+          setDialFreq(fallback.freqValue);
+        }
+      }
+    }
+  }, [handleSelectStation]);
+
+  const handleCreatePlaylist = useCallback((name: string) => {
+    const created: YouTubePlaylist = {
+      id: `pl-${Date.now().toString(36)}`,
+      name,
+      tracks: [],
+      createdAt: Date.now(),
+      repeat: 'all',
+      shuffle: false,
+    };
+    setPlaylists((prev) => [created, ...prev]);
+    setPlaylistNotice(`Created playlist "${name}".`);
+  }, []);
+
+  const handleDeletePlaylist = useCallback((playlistId: string) => {
+    setPlaylists((prev) => prev.filter((p) => p.id !== playlistId));
+    if (activePlaylistIdRef.current === playlistId) {
+      activePlaylistIdRef.current = null;
+      setActivePlaylistId(null);
+      fmEngine.syncYouTubePlaylistToNative([], 'all');
+    }
+  }, []);
+
+  const handleImportYouTubePlaylist = useCallback(
+    (fetched: FetchedYouTubePlaylist, startVideoId?: string) => {
+      const existing = playlistsRef.current.find(
+        (p) => p.sourcePlaylistId === fetched.playlistId
+      );
+      const targetPl: YouTubePlaylist = existing
+        ? {
+            ...existing,
+            name: fetched.title || existing.name,
+            tracks: fetched.tracks,
+          }
+        : {
+            id: `pl-${Date.now().toString(36)}`,
+            name: fetched.title || 'YouTube Playlist',
+            sourcePlaylistId: fetched.playlistId,
+            tracks: fetched.tracks,
+            createdAt: Date.now(),
+            repeat: 'all',
+            shuffle: false,
+          };
+
+      setPlaylists((prev) =>
+        existing
+          ? prev.map((p) => (p.id === existing.id ? targetPl : p))
+          : [targetPl, ...prev]
+      );
+      const startIdx = startVideoId
+        ? Math.max(0, targetPl.tracks.findIndex((t) => t.videoId === startVideoId))
+        : 0;
+      handlePlayPlaylistTrack(targetPl, startIdx);
+    },
+    [handlePlayPlaylistTrack]
+  );
+
+  const handleAddTrackToPlaylist = useCallback((playlistId: string, track: YouTubeTrack) => {
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        if (pl.tracks.some((t) => t.videoId === track.videoId)) {
+          setPlaylistNotice(`"${track.title}" is already in ${pl.name}.`);
+          return pl;
+        }
+        const updated = { ...pl, tracks: [...pl.tracks, track] };
+        if (activePlaylistIdRef.current === pl.id) {
+          shuffleOrderRef.current = null;
+          const nativeStations = updated.tracks.map((t, idx) =>
+            playlistTrackToStation(t, updated, idx)
+          );
+          fmEngine.syncYouTubePlaylistToNative(nativeStations, updated.repeat ?? 'all');
+        }
+        setPlaylistNotice(`Added "${track.title}" to ${pl.name}.`);
+        return updated;
+      })
+    );
+  }, []);
+
+  const handleAddStationToPlaylist = useCallback(
+    (station: Station, explicitPlaylistId?: string) => {
+      const track = stationToYouTubeTrack(station);
+      if (!track) return;
+      const targetId =
+        explicitPlaylistId ||
+        activePlaylistIdRef.current ||
+        playlistsRef.current[0]?.id;
+      if (targetId) {
+        handleAddTrackToPlaylist(targetId, track);
+        return;
+      }
+      const created: YouTubePlaylist = {
+        id: `pl-${Date.now().toString(36)}`,
+        name: 'My YouTube Mix',
+        tracks: [track],
+        createdAt: Date.now(),
+        repeat: 'all',
+        shuffle: false,
+      };
+      setPlaylists((prev) => [created, ...prev]);
+      setPlaylistNotice(`Created "My YouTube Mix" with "${track.title}".`);
+    },
+    [handleAddTrackToPlaylist]
+  );
+
+  const handleTogglePlaylistShuffle = useCallback((playlistId: string) => {
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        const nextShuffle = !pl.shuffle;
+        const updated = { ...pl, shuffle: nextShuffle };
+        shuffleOrderRef.current = null;
+        if (activePlaylistIdRef.current === pl.id) {
+          const order = getPlaylistOrder(updated, activePlaylistIndexRef.current);
+          const nativeStations = order.map((idx) =>
+            playlistTrackToStation(updated.tracks[idx], updated, idx)
+          );
+          fmEngine.syncYouTubePlaylistToNative(nativeStations, updated.repeat ?? 'all');
+        }
+        return updated;
+      })
+    );
+  }, [getPlaylistOrder]);
+
+  const handleCyclePlaylistRepeat = useCallback((playlistId: string) => {
+    const nextMap: Record<'all' | 'one' | 'off', 'all' | 'one' | 'off'> = {
+      all: 'one',
+      one: 'off',
+      off: 'all',
+    };
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        const nextRep = nextMap[pl.repeat ?? 'all'];
+        const updated = { ...pl, repeat: nextRep };
+        if (activePlaylistIdRef.current === pl.id) {
+          const order = getPlaylistOrder(updated, activePlaylistIndexRef.current);
+          const nativeStations = order.map((idx) =>
+            playlistTrackToStation(updated.tracks[idx], updated, idx)
+          );
+          fmEngine.syncYouTubePlaylistToNative(nativeStations, nextRep);
+        }
+        return updated;
+      })
+    );
+  }, [getPlaylistOrder]);
+
+  const handleRemovePlaylistTrack = useCallback((playlistId: string, trackIndex: number) => {
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        const nextTracks = pl.tracks.filter((_, idx) => idx !== trackIndex);
+        const updated = { ...pl, tracks: nextTracks };
+        if (activePlaylistIdRef.current === pl.id) {
+          shuffleOrderRef.current = null;
+          const nativeStations = nextTracks.map((t, idx) =>
+            playlistTrackToStation(t, updated, idx)
+          );
+          fmEngine.syncYouTubePlaylistToNative(nativeStations, updated.repeat ?? 'all');
+        }
+        return updated;
+      })
+    );
+  }, []);
+
+  const handleMovePlaylistTrack = useCallback(
+    (playlistId: string, fromIndex: number, toIndex: number) => {
+      setPlaylists((prev) =>
+        prev.map((pl) => {
+          if (pl.id !== playlistId) return pl;
+          if (
+            fromIndex < 0 ||
+            toIndex < 0 ||
+            fromIndex >= pl.tracks.length ||
+            toIndex >= pl.tracks.length
+          ) {
+            return pl;
+          }
+          const copy = [...pl.tracks];
+          const [moved] = copy.splice(fromIndex, 1);
+          copy.splice(toIndex, 0, moved);
+          const updated = { ...pl, tracks: copy };
+          if (activePlaylistIdRef.current === pl.id) {
+            shuffleOrderRef.current = null;
+            const nativeStations = copy.map((t, idx) =>
+              playlistTrackToStation(t, updated, idx)
+            );
+            fmEngine.syncYouTubePlaylistToNative(nativeStations, updated.repeat ?? 'all');
+          }
+          return updated;
+        })
+      );
+    },
+    []
+  );
 
   const handleToggleFavorite = (stationId: string) => {
     setFavorites((prev) =>
@@ -637,17 +1052,19 @@ export default function App() {
   );
 
   const primaryListStations = useMemo(() => {
-    const modeFiltered = stations.filter((s) =>
-      broadcastMode === 'tv' ? Boolean(s.isTvAudio) : !s.isTvAudio
-    );
+    const modeFiltered = stations.filter((s) => getStationBroadcastMode(s) === broadcastMode);
+    if (broadcastMode === 'youtube') return modeFiltered;
     const cityFiltered = modeFiltered.filter(matchesCity);
     return cityFiltered.length > 0 ? cityFiltered : modeFiltered;
   }, [stations, broadcastMode, matchesCity]);
 
   const homePrimaryPreview = useMemo(() => {
+    if (broadcastMode === 'youtube') {
+      return primaryListStations.slice(0, 6);
+    }
     const others = primaryListStations.filter((s) => s.id !== activeStation.id);
     return (others.length >= 3 ? others : primaryListStations).slice(0, 4);
-  }, [primaryListStations, activeStation.id]);
+  }, [primaryListStations, activeStation.id, broadcastMode]);
 
   const homeSecondaryStrip = useMemo(() => {
     if (broadcastMode === 'fm') {
@@ -672,18 +1089,19 @@ export default function App() {
       const rest = allTv.filter((s) => !priorityIds.includes(s.id));
       return [...priority, ...rest].slice(0, 12);
     }
-    return stations.filter((s) => !s.isTvAudio).slice(0, 12);
+    return stations.filter((s) => !s.isTvAudio && !s.isYouTube).slice(0, 12);
   }, [stations, broadcastMode]);
 
   const exploreStations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return stations.filter((s) => {
-      const matchesMode = broadcastMode === 'tv' ? Boolean(s.isTvAudio) : !s.isTvAudio;
-      const matchesRegion = matchesCity(s);
+      const matchesMode = getStationBroadcastMode(s) === broadcastMode;
+      const matchesRegion = broadcastMode === 'youtube' ? true : matchesCity(s);
       const matchesQuery =
         !q ||
         s.name.toLowerCase().includes(q) ||
         s.city.toLowerCase().includes(q) ||
+        s.host.toLowerCase().includes(q) ||
         s.currentShow.toLowerCase().includes(q) ||
         s.frequency.includes(q);
       return q ? matchesQuery : matchesMode && matchesRegion;
@@ -787,26 +1205,26 @@ export default function App() {
           activeTab !== 'home' ? 'pb-40 lg:pb-28' : 'pb-24'
         }`}
       >
-        {/* Top Segmented Mode Toggle: FM Radio | TV Channel */}
+        {/* Top Segmented Mode Toggle: FM Radio | TV Channel | YouTube */}
         <div className="max-w-xl mx-auto lg:mx-0">
-          <div className="grid grid-cols-2 p-1 rounded-full bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 shadow-xs">
+          <div className="grid grid-cols-3 p-1 rounded-full bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 shadow-xs">
             <button
               type="button"
               onClick={() => {
                 setBroadcastMode('fm');
-                const firstFm = stations.find((s) => !s.isTvAudio);
-                if (activeStation.isTvAudio && firstFm && !isPlaying) {
+                const firstFm = stations.find((s) => !s.isTvAudio && !s.isYouTube);
+                if ((activeStation.isTvAudio || activeStation.isYouTube) && firstFm && !isPlaying) {
                   setActiveStation(firstFm);
                   setDialFreq(firstFm.freqValue);
                 }
               }}
-              className={`min-h-[44px] rounded-full px-4 flex items-center justify-center gap-2 text-sm font-semibold transition-all whitespace-nowrap ${
+              className={`min-h-[44px] rounded-full px-2 sm:px-3 flex items-center justify-center gap-1.5 text-xs sm:text-sm font-semibold transition-all whitespace-nowrap ${
                 broadcastMode === 'fm'
                   ? 'bg-emerald-500 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              <Radio className="w-4 h-4" aria-hidden="true" />
+              <Radio className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>FM Radio</span>
             </button>
 
@@ -820,20 +1238,40 @@ export default function App() {
                   setDialFreq(firstTv.freqValue);
                 }
               }}
-              className={`min-h-[44px] rounded-full px-4 flex items-center justify-center gap-2 text-sm font-semibold transition-all whitespace-nowrap ${
+              className={`min-h-[44px] rounded-full px-2 sm:px-3 flex items-center justify-center gap-1.5 text-xs sm:text-sm font-semibold transition-all whitespace-nowrap ${
                 broadcastMode === 'tv'
                   ? 'bg-emerald-500 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              <Tv className="w-4 h-4" aria-hidden="true" />
+              <Tv className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>TV Channel</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBroadcastMode('youtube');
+                const firstYt = stations.find((s) => s.isYouTube);
+                if (!activeStation.isYouTube && firstYt && !isPlaying) {
+                  setActiveStation(firstYt);
+                  setDialFreq(firstYt.freqValue);
+                }
+              }}
+              className={`min-h-[44px] rounded-full px-2 sm:px-3 flex items-center justify-center gap-1.5 text-xs sm:text-sm font-semibold transition-all whitespace-nowrap ${
+                broadcastMode === 'youtube'
+                  ? 'bg-emerald-500 text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Youtube className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>YouTube</span>
             </button>
           </div>
         </div>
 
         {/* City / Region Filter Row: All Bangladesh | Dhaka | Chattogram */}
-        {activeTab !== 'favorites' && (
+        {activeTab !== 'favorites' && broadcastMode !== 'youtube' && (
           <div className="grid grid-cols-3 gap-2 max-w-xl mx-auto lg:mx-0">
             {(['All Bangladesh', 'Dhaka', 'Chattogram'] as const).map((city) => {
               const active = cityFilter === city;
@@ -893,7 +1331,7 @@ export default function App() {
               />
 
               {recentStations.length > 0 && (
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
                   <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0 pr-1">
                     Recent
                   </span>
@@ -942,13 +1380,53 @@ export default function App() {
               )}
             </div>
 
-            {/* Right / Bottom: FM Stations + TV Channel Audio Strip */}
+            {/* Right / Bottom: FM Stations + TV Channel Audio + YouTube Radio Strip */}
             <div className="lg:col-span-7 space-y-6">
+              {broadcastMode === 'youtube' && (
+                <>
+                  <YouTubeAddCard
+                    existingStations={stations}
+                    playlists={playlists}
+                    onAddAndPlay={handleAddYouTubeStation}
+                    onImportPlaylist={handleImportYouTubePlaylist}
+                    onAddTrackToPlaylist={handleAddTrackToPlaylist}
+                  />
+
+                  <YouTubePlaylistDeck
+                    playlists={playlists}
+                    activePlaylistId={activePlaylistId}
+                    activeStation={activeStation}
+                    isPlaying={isPlaying}
+                    onCreatePlaylist={handleCreatePlaylist}
+                    onDeletePlaylist={handleDeletePlaylist}
+                    onPlayPlaylistTrack={handlePlayPlaylistTrack}
+                    onTogglePlay={handleTogglePlay}
+                    onToggleShuffle={handleTogglePlaylistShuffle}
+                    onCycleRepeat={handleCyclePlaylistRepeat}
+                    onRemoveTrack={handleRemovePlaylistTrack}
+                    onMoveTrack={handleMovePlaylistTrack}
+                    onAddCurrentStationToPlaylist={(plId) =>
+                      handleAddStationToPlaylist(activeStation, plId)
+                    }
+                  />
+
+                  {playlistNotice && (
+                    <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400 px-1">
+                      {playlistNotice}
+                    </p>
+                  )}
+                </>
+              )}
+
               {/* Primary List Section */}
               <section className="space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <h2 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
-                    {broadcastMode === 'fm' ? 'FM Stations' : 'TV Channels'}
+                    {broadcastMode === 'fm'
+                      ? 'FM Stations'
+                      : broadcastMode === 'tv'
+                        ? 'TV Channels'
+                        : 'YouTube Radio'}
                   </h2>
                   <button
                     type="button"
@@ -970,6 +1448,12 @@ export default function App() {
                       isFavorite={favorites.includes(station.id)}
                       onSelect={handleToggleStation}
                       onToggleFavorite={handleToggleFavorite}
+                      onDelete={station.isCustomYouTube ? handleDeleteCustomYouTube : undefined}
+                      onAddToPlaylist={
+                        station.isYouTube && station.youtubeVideoId
+                          ? (st) => handleAddStationToPlaylist(st)
+                          : undefined
+                      }
                     />
                   ))}
                 </div>
@@ -994,7 +1478,7 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="flex items-stretch gap-2.5 overflow-x-auto pb-1 lg:grid lg:grid-cols-3 lg:overflow-visible">
+                <div className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-1 lg:grid lg:grid-cols-3 lg:overflow-visible">
                   {homeSecondaryStrip.map((station) => {
                     const isCurrent = station.id === activeStation.id && !isStaticOnly;
                     return (
@@ -1036,9 +1520,45 @@ export default function App() {
           </div>
         )}
 
-        {/* EXPLORE TAB: Full Searchable 60+ Channel Directory */}
+        {/* EXPLORE TAB: Full Searchable Channel Directory */}
         {activeTab === 'explore' && (
           <section className="space-y-4">
+            {broadcastMode === 'youtube' && (
+              <>
+                <YouTubeAddCard
+                  existingStations={stations}
+                  playlists={playlists}
+                  onAddAndPlay={handleAddYouTubeStation}
+                  onImportPlaylist={handleImportYouTubePlaylist}
+                  onAddTrackToPlaylist={handleAddTrackToPlaylist}
+                />
+
+                <YouTubePlaylistDeck
+                  playlists={playlists}
+                  activePlaylistId={activePlaylistId}
+                  activeStation={activeStation}
+                  isPlaying={isPlaying}
+                  onCreatePlaylist={handleCreatePlaylist}
+                  onDeletePlaylist={handleDeletePlaylist}
+                  onPlayPlaylistTrack={handlePlayPlaylistTrack}
+                  onTogglePlay={handleTogglePlay}
+                  onToggleShuffle={handleTogglePlaylistShuffle}
+                  onCycleRepeat={handleCyclePlaylistRepeat}
+                  onRemoveTrack={handleRemovePlaylistTrack}
+                  onMoveTrack={handleMovePlaylistTrack}
+                  onAddCurrentStationToPlaylist={(plId) =>
+                    handleAddStationToPlaylist(activeStation, plId)
+                  }
+                />
+
+                {playlistNotice && (
+                  <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400 px-1">
+                    {playlistNotice}
+                  </p>
+                )}
+              </>
+            )}
+
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="relative flex-1">
                 <Search
@@ -1049,24 +1569,26 @@ export default function App() {
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search BD radio, Jamuna TV, T Sports, Channel i, or MHz..."
-                  aria-label="Search Bangladesh stations and TV channels"
+                  placeholder="Search BD radio, Jamuna TV, T Sports, YouTube, or MHz..."
+                  aria-label="Search Bangladesh stations, TV channels, and YouTube"
                   className="w-full min-h-[44px] pl-10 pr-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={() => void handleFetchLiveDirectory()}
-                disabled={directoryLoading}
-                className="min-h-[44px] px-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 flex items-center justify-center gap-2 shrink-0 disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`w-4 h-4 text-emerald-500 ${directoryLoading ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>Load More BD Radio</span>
-              </button>
+              {broadcastMode !== 'youtube' && (
+                <button
+                  type="button"
+                  onClick={() => void handleFetchLiveDirectory()}
+                  disabled={directoryLoading}
+                  className="min-h-[44px] px-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 flex items-center justify-center gap-2 shrink-0 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-4 h-4 text-emerald-500 ${directoryLoading ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>Load More BD Radio</span>
+                </button>
+              )}
             </div>
 
             {directoryNotice && (
@@ -1076,7 +1598,7 @@ export default function App() {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
               {exploreStations.length === 0 ? (
                 <div className="lg:col-span-2 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                  No matching Bangladesh channels found.
+                  No matching channels found.
                 </div>
               ) : (
                 exploreStations.map((station) => (
@@ -1088,6 +1610,12 @@ export default function App() {
                     isFavorite={favorites.includes(station.id)}
                     onSelect={handleToggleStation}
                     onToggleFavorite={handleToggleFavorite}
+                    onDelete={station.isCustomYouTube ? handleDeleteCustomYouTube : undefined}
+                    onAddToPlaylist={
+                      station.isYouTube && station.youtubeVideoId
+                        ? (st) => handleAddStationToPlaylist(st)
+                        : undefined
+                    }
                   />
                 ))
               )}
@@ -1148,6 +1676,7 @@ export default function App() {
                       isFavorite
                       onSelect={handleToggleStation}
                       onToggleFavorite={handleToggleFavorite}
+                      onDelete={station.isCustomYouTube ? handleDeleteCustomYouTube : undefined}
                     />
                   ))}
                 </div>

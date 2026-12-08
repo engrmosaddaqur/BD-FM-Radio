@@ -37,6 +37,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        keepWebViewActiveForSession();
+    }
+
+    @Override
     public void onPause() {
         super.onPause();
         keepWebViewActiveForSession();
@@ -45,6 +51,12 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStop() {
         super.onStop();
+        keepWebViewActiveForSession();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
         keepWebViewActiveForSession();
     }
 

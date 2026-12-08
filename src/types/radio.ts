@@ -2,7 +2,8 @@ export type RegionName =
   | 'BD FM Radio'
   | 'BD TV Audio'
   | 'Betar & Regional'
-  | 'Islamic & Cultural';
+  | 'Islamic & Cultural'
+  | 'YouTube Radio';
 
 export type GenreName =
   | 'Acoustic & Folk'
@@ -40,6 +41,31 @@ export interface Station {
   description: string;
   isCommunityFeed?: boolean;
   isTvAudio?: boolean;
+  isYouTube?: boolean;
+  youtubeVideoId?: string;
+  youtubePlaylistId?: string;
+  youtubeSearchQuery?: string;
+  isCustomYouTube?: boolean;
+  playlistTrackLabel?: string;
+}
+
+export interface YouTubeTrack {
+  id: string;
+  videoId: string;
+  title: string;
+  channel: string;
+  durationLabel?: string;
+  thumbnailUrl: string;
+}
+
+export interface YouTubePlaylist {
+  id: string;
+  name: string;
+  sourcePlaylistId?: string;
+  tracks: YouTubeTrack[];
+  createdAt: number;
+  shuffle?: boolean;
+  repeat?: 'all' | 'one' | 'off';
 }
 
 export interface ScheduleSlot {

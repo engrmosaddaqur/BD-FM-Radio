@@ -176,11 +176,19 @@ export function FMDialTuner({
               {isStaticOnly
                 ? 'Between Stations'
                 : liveTitle
-                  ? `${activeStation.frequency} ${activeStation.isTvAudio ? 'MHz' : 'FM'} · ${liveTitle}`
-                  : activeStation.isTvAudio
-                    ? `${activeStation.city} · ${activeStation.frequency} MHz · TV Audio`
-                    : `${activeStation.city} · ${activeStation.frequency} FM`}
+                  ? `${activeStation.frequency} ${activeStation.isTvAudio || activeStation.isYouTube ? 'MHz' : 'FM'} · ${liveTitle}`
+                  : activeStation.isYouTube
+                    ? `${activeStation.host} · ${activeStation.frequency} MHz · YT Audio`
+                    : activeStation.isTvAudio
+                      ? `${activeStation.city} · ${activeStation.frequency} MHz · TV Audio`
+                      : `${activeStation.city} · ${activeStation.frequency} FM`}
             </p>
+
+            {activeStation.playlistTrackLabel && !isStaticOnly && (
+              <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 truncate">
+                Playlist · {activeStation.playlistTrackLabel}
+              </p>
+            )}
 
             {/* Centered Symmetrical Waveform */}
             <div className="pt-1">
@@ -332,7 +340,7 @@ export function FMDialTuner({
                         ? `Preset ${idx + 1}: ${presetStation.name}`
                         : `Tap to save ${activeStation.name} to Preset ${idx + 1}`
                   }
-                  className={`min-h-[34px] px-1 rounded-xl border text-[10px] font-mono font-semibold tabular-nums transition-all truncate ${
+                  className={`min-h-[34px] px-0.5 rounded-xl border text-[10px] font-mono font-semibold tracking-tight tabular-nums transition-all truncate ${
                     assigningPreset
                       ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300 animate-pulse'
                       : isCurrent
@@ -340,7 +348,7 @@ export function FMDialTuner({
                         : 'bg-white/70 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-emerald-500/60'
                   }`}
                 >
-                  {presetStation ? `${idx + 1}·${presetStation.frequency}` : `P${idx + 1}`}
+                  {presetStation ? presetStation.frequency : `P${idx + 1}`}
                 </button>
               );
             })}

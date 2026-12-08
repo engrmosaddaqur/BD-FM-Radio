@@ -23,12 +23,15 @@ export function SpectrumVisualizer({
     if (!ctx) return;
 
     let rafId = 0;
+    let cancelled = false;
+    const isActive = isPlaying || isBuffering;
     const barCount = compact ? 7 : variant === 'mirror' ? 31 : 24;
     const data = new Uint8Array(32);
     const smoothed = new Float32Array(barCount).fill(0.14);
     let phase = 0;
 
     const render = () => {
+      if (cancelled) return;
       const dpr = window.devicePixelRatio || 1;
       const width = canvas.clientWidth;
       const height = canvas.clientHeight;
@@ -43,7 +46,9 @@ export function SpectrumVisualizer({
       }
 
       if (width <= 0 || height <= 0) {
-        rafId = window.requestAnimationFrame(render);
+        if (isActive) {
+          rafId = window.requestAnimationFrame(render);
+        }
         return;
       }
 
@@ -51,7 +56,7 @@ export function SpectrumVisualizer({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, width, height);
 
-      const hasAnalyserData = fmEngine.getFrequencyData(data);
+      const hasAnalyserData = isActive ? fmEngine.getFrequencyData(data) : false;
       let energySum = 0;
       if (hasAnalyserData) {
         for (let i = 0; i < barCount; i++) {
@@ -61,7 +66,7 @@ export function SpectrumVisualizer({
 
       phase += isPlaying ? 0.085 : 0.015;
 
-      const gap = compact ? 2.5 : variant === 'mirror' ? 4 : 4;
+      const gap = compact ? 2.5 : 4;
       const barWidth = compact
         ? 2.2
         : Math.max(2.5, Math.min(4, (width - gap * (barCount - 1)) / barCount));
@@ -96,7 +101,12 @@ export function SpectrumVisualizer({
           }
         }
 
-        smoothed[i] += (targetNorm - smoothed[i]) * 0.22;
+        if (isActive) {
+          smoothed[i] += (targetNorm - smoothed[i]) * 0.22;
+        } else {
+          smoothed[i] = targetNorm;
+        }
+
         const barHeight = Math.max(barWidth, smoothed[i] * (height - 2));
         const x = startX + i * (barWidth + gap);
         const y = variant === 'mirror' ? (height - barHeight) / 2 : height - barHeight;
@@ -113,11 +123,24 @@ export function SpectrumVisualizer({
       }
 
       ctx.restore();
-      rafId = window.requestAnimationFrame(render);
+      if (isActive) {
+        rafId = window.requestAnimationFrame(render);
+      }
     };
 
     rafId = window.requestAnimationFrame(render);
-    return () => window.cancelAnimationFrame(rafId);
+    const onResize = () => {
+      if (!isActive) {
+        window.requestAnimationFrame(render);
+      }
+    };
+    window.addEventListener('resize', onResize);
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+    };
   }, [isPlaying, isBuffering, compact, variant]);
 
   return (

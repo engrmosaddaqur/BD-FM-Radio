@@ -1,4 +1,4 @@
-import { Heart, Pause, Play } from 'lucide-react';
+import { Heart, ListPlus, Pause, Play, Trash2 } from 'lucide-react';
 import { Station } from '../types/radio';
 import { StationBadge } from './StationBadge';
 
@@ -9,6 +9,8 @@ interface StationRowProps {
   isFavorite: boolean;
   onSelect: (station: Station) => void;
   onToggleFavorite: (stationId: string) => void;
+  onDelete?: (stationId: string) => void;
+  onAddToPlaylist?: (station: Station) => void;
 }
 
 export function StationRow({
@@ -18,6 +20,8 @@ export function StationRow({
   isFavorite,
   onSelect,
   onToggleFavorite,
+  onDelete,
+  onAddToPlaylist,
 }: StationRowProps) {
   const isCurrentlyPlaying = isActive && isPlaying;
 
@@ -43,9 +47,11 @@ export function StationRow({
             {station.name}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate mt-0.5">
-            {station.isTvAudio
-              ? `${station.city} · ${station.frequency} MHz`
-              : `${station.city} · ${station.frequency} FM`}
+            {station.isYouTube
+              ? `${station.host} · ${station.frequency} MHz · YT Audio`
+              : station.isTvAudio
+                ? `${station.city} · ${station.frequency} MHz`
+                : `${station.city} · ${station.frequency} FM`}
           </p>
         </div>
       </button>
@@ -54,14 +60,39 @@ export function StationRow({
         {!station.isCommunityFeed && (
           <span
             className={`hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wide ${
-              isCurrentlyPlaying
-                ? 'bg-red-600 text-white'
-                : 'bg-red-600/90 text-white'
+              station.isYouTube
+                ? 'bg-rose-600 text-white'
+                : isCurrentlyPlaying
+                  ? 'bg-red-600 text-white'
+                  : 'bg-red-600/90 text-white'
             }`}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-white" aria-hidden="true" />
-            <span>LIVE</span>
+            <span>{station.isYouTube ? 'YT' : 'LIVE'}</span>
           </span>
+        )}
+
+        {onAddToPlaylist && station.isYouTube && station.youtubeVideoId && (
+          <button
+            type="button"
+            onClick={() => onAddToPlaylist(station)}
+            aria-label={`Add ${station.name} to playlist`}
+            title="Add to active playlist"
+            className="min-h-[44px] min-w-[38px] flex items-center justify-center rounded-full text-slate-400 hover:text-emerald-500 transition-colors"
+          >
+            <ListPlus className="w-4 h-4" aria-hidden="true" />
+          </button>
+        )}
+
+        {onDelete && station.isCustomYouTube && (
+          <button
+            type="button"
+            onClick={() => onDelete(station.id)}
+            aria-label={`Remove ${station.name}`}
+            className="min-h-[44px] min-w-[38px] flex items-center justify-center rounded-full text-slate-400 hover:text-rose-500 transition-colors"
+          >
+            <Trash2 className="w-4 h-4" aria-hidden="true" />
+          </button>
         )}
 
         <button

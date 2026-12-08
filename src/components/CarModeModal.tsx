@@ -97,7 +97,8 @@ export function CarModeModal({
           </h2>
 
           <p className="font-mono text-xl sm:text-2xl font-bold text-emerald-400 tabular-nums">
-            {station.frequency} {station.isTvAudio ? 'MHz · TV Audio' : 'FM'}
+            {station.frequency}{' '}
+            {station.isYouTube ? 'MHz · YT Audio' : station.isTvAudio ? 'MHz · TV Audio' : 'FM'}
           </p>
 
           <p className="text-sm text-slate-300 truncate">

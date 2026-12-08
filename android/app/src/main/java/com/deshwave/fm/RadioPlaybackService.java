@@ -52,6 +52,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
 import org.json.JSONArray;
@@ -61,8 +63,10 @@ public class RadioPlaybackService extends Service {
 
     public static final String ACTION_START_OR_UPDATE = "com.deshwave.fm.ACTION_START_OR_UPDATE";
     public static final String ACTION_PLAY_NATIVE = "com.deshwave.fm.ACTION_PLAY_NATIVE";
+    public static final String ACTION_PLAY_YOUTUBE = "com.deshwave.fm.ACTION_PLAY_YOUTUBE";
     public static final String ACTION_PAUSE_NATIVE = "com.deshwave.fm.ACTION_PAUSE_NATIVE";
     public static final String ACTION_SET_QUEUE = "com.deshwave.fm.ACTION_SET_QUEUE";
+    public static final String ACTION_SET_YT_PLAYLIST = "com.deshwave.fm.ACTION_SET_YT_PLAYLIST";
     public static final String ACTION_SET_AUDIO_PARAMS = "com.deshwave.fm.ACTION_SET_AUDIO_PARAMS";
     public static final String ACTION_STOP = "com.deshwave.fm.ACTION_STOP";
     public static final String ACTION_USER_STOP = "com.deshwave.fm.ACTION_USER_STOP";
@@ -77,9 +81,14 @@ public class RadioPlaybackService extends Service {
     public static final String EXTRA_STREAM_URL = "streamUrl";
     public static final String EXTRA_FALLBACK_URL = "fallbackStreamUrl";
     public static final String EXTRA_IS_TV_AUDIO = "isTvAudio";
+    public static final String EXTRA_IS_YOUTUBE = "isYouTube";
+    public static final String EXTRA_IN_PLAYLIST = "inPlaylist";
+    public static final String EXTRA_YOUTUBE_VIDEO_ID = "youtubeVideoId";
     public static final String EXTRA_IS_PLAYING = "isPlaying";
     public static final String EXTRA_IS_BUFFERING = "isBuffering";
     public static final String EXTRA_QUEUE_JSON = "queueJson";
+    public static final String EXTRA_PLAYLIST_JSON = "playlistJson";
+    public static final String EXTRA_PLAYLIST_REPEAT = "playlistRepeat";
     public static final String EXTRA_VOLUME = "volume";
     public static final String EXTRA_IS_MUTED = "isMuted";
     public static final String EXTRA_EQ_PRESET = "eqPreset";
@@ -100,6 +109,8 @@ public class RadioPlaybackService extends Service {
         public String streamUrl;
         public String fallbackStreamUrl;
         public boolean isTvAudio;
+        public boolean isYouTube;
+        public String youtubeVideoId;
     }
 
     public interface ServiceEventListener {
@@ -109,7 +120,8 @@ public class RadioPlaybackService extends Service {
                 boolean isPlaying,
                 boolean isBuffering,
                 String liveTitle,
-                String errorMessage
+                String errorMessage,
+                boolean fallbackToWebYouTube
         );
     }
 
@@ -206,7 +218,11 @@ public class RadioPlaybackService extends Service {
     }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService ytExecutor = Executors.newSingleThreadExecutor();
     private final List<StationEntry> queue = new ArrayList<>();
+    private final List<StationEntry> ytPlaylistQueue = new ArrayList<>();
+    private String ytPlaylistRepeat = "all";
+    private boolean currentInPlaylist = false;
 
     private MediaSession mediaSession;
     private ExoPlayer exoPlayer;
@@ -237,6 +253,8 @@ public class RadioPlaybackService extends Service {
     private String currentStreamUrl = "";
     private String currentFallbackUrl = "";
     private boolean currentIsTvAudio = false;
+    private boolean currentIsYouTube = false;
+    private String currentYoutubeVideoId = "";
 
     private boolean nativePlayerMode = false;
     private boolean isSwitchingStation = false;
@@ -490,9 +508,7 @@ public class RadioPlaybackService extends Service {
         pausedByTransientFocus = false;
     }
 
-    private void ensureExoPlayer() {
-        if (exoPlayer != null) return;
-
+    private OkHttpClient ensureOkHttpClient() {
         if (okHttpClient == null) {
             okHttpClient = new OkHttpClient.Builder()
                     .connectTimeout(12, TimeUnit.SECONDS)
@@ -502,6 +518,13 @@ public class RadioPlaybackService extends Service {
                     .retryOnConnectionFailure(true)
                     .build();
         }
+        return okHttpClient;
+    }
+
+    private void ensureExoPlayer() {
+        if (exoPlayer != null) return;
+
+        ensureOkHttpClient();
 
         final OkHttpDataSource.Factory okHttpFactory = new OkHttpDataSource.Factory(okHttpClient)
                 .setUserAgent(STREAM_USER_AGENT);
@@ -570,9 +593,18 @@ public class RadioPlaybackService extends Service {
                     syncForegroundAndWidgets();
                     emitNativeState(null);
                 } else if (playbackState == Player.STATE_ENDED) {
-                    if (currentIsPlaying && !pausedByTransientFocus && !isSwitchingStation
-                            && currentStreamUrl != null && !currentStreamUrl.isEmpty()) {
-                        scheduleSameChannelRetry(activeLoadToken, 1000L);
+                    if (currentIsPlaying && !pausedByTransientFocus && !isSwitchingStation) {
+                        if (currentIsYouTube && currentInPlaylist && !ytPlaylistQueue.isEmpty()) {
+                            if ("one".equals(ytPlaylistRepeat) && currentStreamUrl != null && !currentStreamUrl.isEmpty()) {
+                                startExoMediaItem(currentStreamUrl);
+                            } else {
+                                stepPlaylistNative(1, true);
+                            }
+                        } else if (currentIsYouTube && !queue.isEmpty()) {
+                            stepQueueNative(1);
+                        } else if (currentStreamUrl != null && !currentStreamUrl.isEmpty()) {
+                            scheduleSameChannelRetry(activeLoadToken, 1000L);
+                        }
                     }
                 }
             }
@@ -632,7 +664,21 @@ public class RadioPlaybackService extends Service {
                     return;
                 }
 
-                if (sameChannelRetryCount < 2) {
+                if (currentIsYouTube) {
+                    nativePlayerMode = false;
+                    isSwitchingStation = false;
+                    sameChannelRetryCount = 0;
+                    if (exoPlayer != null) {
+                        exoPlayer.setPlayWhenReady(false);
+                        exoPlayer.stop();
+                    }
+                    requestRadioAudioFocus();
+                    syncForegroundAndWidgets();
+                    emitNativeState(null, true);
+                    return;
+                }
+
+                if (sameChannelRetryCount < 4) {
                     sameChannelRetryCount++;
                     long delayMs = sameChannelRetryCount * 1400L;
                     currentIsBuffering = true;
@@ -780,7 +826,20 @@ public class RadioPlaybackService extends Service {
     }
 
     private void handleRemotePlay() {
-        if (nativePlayerMode || !currentStreamUrl.isEmpty()) {
+        if (currentIsYouTube && !currentYoutubeVideoId.isEmpty() && (!nativePlayerMode && sEventListener == null)) {
+            StationEntry entry = new StationEntry();
+            entry.id = currentStationId;
+            entry.name = currentStationName;
+            entry.frequency = currentFrequency;
+            entry.showTitle = currentShowTitle;
+            entry.streamUrl = currentStreamUrl;
+            entry.isTvAudio = false;
+            entry.isYouTube = true;
+            entry.youtubeVideoId = currentYoutubeVideoId;
+            playYouTubeStation(entry, currentInPlaylist);
+            return;
+        }
+        if (nativePlayerMode || (!currentIsYouTube && !currentStreamUrl.isEmpty())) {
             cancelPendingRetry();
             activeLoadToken++;
             nativePlayerMode = true;
@@ -807,6 +866,7 @@ public class RadioPlaybackService extends Service {
         sIsBuffering = true;
         sSessionActive = true;
         acquireLocks();
+        requestRadioAudioFocus();
         syncForegroundAndWidgets();
         dispatchAction("play");
     }
@@ -838,6 +898,11 @@ public class RadioPlaybackService extends Service {
     }
 
     private void handleRemoteStep(int direction) {
+        if (currentIsYouTube && currentInPlaylist && !ytPlaylistQueue.isEmpty()) {
+            consecutiveErrorSkips = 0;
+            stepPlaylistNative(direction, false);
+            return;
+        }
         if (!queue.isEmpty() && (nativePlayerMode || !currentStreamUrl.isEmpty())) {
             consecutiveErrorSkips = 0;
             stepQueueNative(direction);
@@ -853,11 +918,31 @@ public class RadioPlaybackService extends Service {
         dispatchAction(direction > 0 ? "next" : "prev");
     }
 
+    private void stepPlaylistNative(int direction, boolean respectRepeatOff) {
+        if (ytPlaylistQueue.isEmpty()) return;
+        int idx = -1;
+        for (int i = 0; i < ytPlaylistQueue.size(); i++) {
+            if (ytPlaylistQueue.get(i).id.equals(currentStationId)) {
+                idx = i;
+                break;
+            }
+        }
+        if (respectRepeatOff && "off".equals(ytPlaylistRepeat) && idx != -1 && idx + direction >= ytPlaylistQueue.size()) {
+            handleRemotePause();
+            return;
+        }
+        int nextIdx = idx == -1
+                ? (direction > 0 ? 0 : ytPlaylistQueue.size() - 1)
+                : (idx + direction + ytPlaylistQueue.size()) % ytPlaylistQueue.size();
+        StationEntry next = ytPlaylistQueue.get(nextIdx);
+        playYouTubeStation(next, true);
+    }
+
     private void stepQueueNative(int direction) {
         if (queue.isEmpty()) return;
         List<StationEntry> modeList = new ArrayList<>();
         for (StationEntry item : queue) {
-            if (item.isTvAudio == currentIsTvAudio) {
+            if (item.isTvAudio == currentIsTvAudio && item.isYouTube == currentIsYouTube) {
                 modeList.add(item);
             }
         }
@@ -873,10 +958,15 @@ public class RadioPlaybackService extends Service {
                 ? (direction > 0 ? 0 : pool.size() - 1)
                 : (idx + direction + pool.size()) % pool.size();
         StationEntry next = pool.get(nextIdx);
+        currentInPlaylist = false;
         playNativeStation(next);
     }
 
     private void playNativeStation(StationEntry entry) {
+        if (entry.isYouTube && entry.youtubeVideoId != null && !entry.youtubeVideoId.isEmpty()) {
+            playYouTubeStation(entry, false);
+            return;
+        }
         cancelPendingRetry();
         activeLoadToken++;
         nativePlayerMode = true;
@@ -885,6 +975,7 @@ public class RadioPlaybackService extends Service {
         waitingForNetwork = false;
         pausedByTransientFocus = false;
         sameChannelRetryCount = 0;
+        currentInPlaylist = false;
 
         currentStationId = entry.id;
         currentStationName = entry.name;
@@ -894,6 +985,8 @@ public class RadioPlaybackService extends Service {
         currentStreamUrl = entry.streamUrl;
         currentFallbackUrl = entry.fallbackStreamUrl != null ? entry.fallbackStreamUrl : "";
         currentIsTvAudio = entry.isTvAudio;
+        currentIsYouTube = entry.isYouTube;
+        currentYoutubeVideoId = entry.youtubeVideoId != null ? entry.youtubeVideoId : "";
 
         sCurrentStationId = currentStationId;
         sLiveTitle = "";
@@ -909,6 +1002,87 @@ public class RadioPlaybackService extends Service {
         syncForegroundAndWidgets();
         emitNativeState(null);
         startExoMediaItem(currentStreamUrl);
+    }
+
+    private void playYouTubeStation(final StationEntry entry, final boolean inPlaylist) {
+        cancelPendingRetry();
+        final long token = ++activeLoadToken;
+        nativePlayerMode = true;
+        isSwitchingStation = true;
+        triedFallback = false;
+        waitingForNetwork = false;
+        pausedByTransientFocus = false;
+        sameChannelRetryCount = 0;
+        currentInPlaylist = inPlaylist;
+        if (inPlaylist && ytPlaylistQueue.isEmpty()) {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String savedRepeat = prefs.getString("ytPlaylistRepeat", "all");
+            if (savedRepeat != null && !savedRepeat.isEmpty()) {
+                ytPlaylistRepeat = savedRepeat;
+            }
+            String savedYtPlaylist = prefs.getString("ytPlaylistJson", "");
+            if (savedYtPlaylist != null && !savedYtPlaylist.isEmpty()) {
+                parseAndSetYouTubePlaylist(savedYtPlaylist);
+            }
+        }
+
+        currentStationId = entry.id;
+        currentStationName = entry.name;
+        currentFrequency = entry.frequency.contains("MHz") ? entry.frequency : entry.frequency + " MHz";
+        currentShowTitle = entry.showTitle != null && !entry.showTitle.isEmpty() ? entry.showTitle : "YouTube Radio";
+        currentLiveIcyTitle = "";
+        currentStreamUrl = entry.streamUrl != null ? entry.streamUrl : "";
+        currentFallbackUrl = "";
+        currentIsTvAudio = false;
+        currentIsYouTube = true;
+        currentYoutubeVideoId = entry.youtubeVideoId != null ? entry.youtubeVideoId : "";
+
+        sCurrentStationId = currentStationId;
+        sLiveTitle = "";
+        currentIsPlaying = true;
+        currentIsBuffering = true;
+        sIsPlaying = true;
+        sIsBuffering = true;
+        sSessionActive = true;
+
+        persistLastStation();
+        acquireLocks();
+        requestRadioAudioFocus();
+        syncForegroundAndWidgets();
+        emitNativeState(null);
+
+        final OkHttpClient client = ensureOkHttpClient();
+        final String videoId = currentYoutubeVideoId;
+        ytExecutor.execute(() -> {
+            YouTubeStreamResolver.ResolvedAudio resolved =
+                    YouTubeStreamResolver.resolveAudioStream(client, videoId);
+            mainHandler.post(() -> {
+                if (token != activeLoadToken || !currentIsPlaying) {
+                    return;
+                }
+                if (resolved != null && resolved.streamUrl != null && !resolved.streamUrl.isEmpty()) {
+                    currentStreamUrl = resolved.streamUrl;
+                    if (resolved.title != null && !resolved.title.isEmpty()) {
+                        currentLiveIcyTitle = resolved.title;
+                        sLiveTitle = resolved.title;
+                    }
+                    requestRadioAudioFocus();
+                    syncForegroundAndWidgets();
+                    startExoMediaItem(resolved.streamUrl);
+                } else {
+                    // Fallback cleanly to WebView YouTube IFrame audio while keeping Service, Focus & Notification active
+                    nativePlayerMode = false;
+                    isSwitchingStation = false;
+                    if (exoPlayer != null) {
+                        exoPlayer.setPlayWhenReady(false);
+                        exoPlayer.stop();
+                    }
+                    requestRadioAudioFocus();
+                    syncForegroundAndWidgets();
+                    emitNativeState(null, true);
+                }
+            });
+        });
     }
 
     @Override
@@ -955,6 +1129,16 @@ public class RadioPlaybackService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (ACTION_SET_YT_PLAYLIST.equals(action) && intent != null) {
+            String playlistJson = intent.getStringExtra(EXTRA_PLAYLIST_JSON);
+            String repeat = intent.getStringExtra(EXTRA_PLAYLIST_REPEAT);
+            if (repeat != null && !repeat.isEmpty()) {
+                ytPlaylistRepeat = repeat;
+            }
+            parseAndSetYouTubePlaylist(playlistJson);
+            return START_NOT_STICKY;
+        }
+
         if (ACTION_SET_AUDIO_PARAMS.equals(action) && intent != null) {
             if (intent.hasExtra(EXTRA_VOLUME)) {
                 currentVolume = intent.getFloatExtra(EXTRA_VOLUME, currentVolume);
@@ -977,6 +1161,39 @@ public class RadioPlaybackService extends Service {
                 applyAudioEffects();
             }
             return START_NOT_STICKY;
+        }
+
+        if (ACTION_PLAY_YOUTUBE.equals(action) && intent != null) {
+            if (intent.hasExtra(EXTRA_VOLUME)) {
+                currentVolume = intent.getFloatExtra(EXTRA_VOLUME, currentVolume);
+            }
+            if (intent.hasExtra(EXTRA_IS_MUTED)) {
+                currentIsMuted = intent.getBooleanExtra(EXTRA_IS_MUTED, currentIsMuted);
+            }
+            if (intent.hasExtra(EXTRA_EQ_PRESET)) {
+                String eq = intent.getStringExtra(EXTRA_EQ_PRESET);
+                if (eq != null) currentEqPreset = eq;
+            }
+            if (intent.hasExtra(EXTRA_LOUDNESS_BOOST)) {
+                currentLoudnessBoost = intent.getBooleanExtra(EXTRA_LOUDNESS_BOOST, currentLoudnessBoost);
+            }
+            if (intent.hasExtra(EXTRA_AUTO_SKIP)) {
+                currentAutoSkipOffline = intent.getBooleanExtra(EXTRA_AUTO_SKIP, currentAutoSkipOffline);
+            }
+
+            boolean inPlaylist = intent.getBooleanExtra(EXTRA_IN_PLAYLIST, false);
+            StationEntry entry = new StationEntry();
+            entry.id = nonEmpty(intent.getStringExtra(EXTRA_STATION_ID), currentStationId);
+            entry.name = nonEmpty(intent.getStringExtra(EXTRA_STATION_NAME), currentStationName);
+            entry.frequency = nonEmpty(intent.getStringExtra(EXTRA_FREQUENCY), currentFrequency);
+            entry.showTitle = nonEmpty(intent.getStringExtra(EXTRA_SHOW_TITLE), currentShowTitle);
+            entry.streamUrl = nonEmpty(intent.getStringExtra(EXTRA_STREAM_URL), currentStreamUrl);
+            entry.isTvAudio = false;
+            entry.isYouTube = true;
+            entry.youtubeVideoId = nonEmpty(intent.getStringExtra(EXTRA_YOUTUBE_VIDEO_ID), "");
+            consecutiveErrorSkips = 0;
+            playYouTubeStation(entry, inPlaylist);
+            return START_STICKY;
         }
 
         if (ACTION_PLAY_NATIVE.equals(action) && intent != null) {
@@ -1005,6 +1222,8 @@ public class RadioPlaybackService extends Service {
             entry.streamUrl = nonEmpty(intent.getStringExtra(EXTRA_STREAM_URL), currentStreamUrl);
             entry.fallbackStreamUrl = intent.getStringExtra(EXTRA_FALLBACK_URL);
             entry.isTvAudio = intent.getBooleanExtra(EXTRA_IS_TV_AUDIO, false);
+            entry.isYouTube = false;
+            entry.youtubeVideoId = "";
             consecutiveErrorSkips = 0;
             playNativeStation(entry);
             return START_STICKY;
@@ -1029,7 +1248,7 @@ public class RadioPlaybackService extends Service {
             return START_STICKY;
         }
 
-        // ACTION_START_OR_UPDATE (used for Studio Ambient / paused metadata updates)
+        // ACTION_START_OR_UPDATE (used for Studio Ambient / WebView YouTube / paused metadata updates)
         if (intent != null) {
             cancelPendingRetry();
             nativePlayerMode = false;
@@ -1039,7 +1258,6 @@ public class RadioPlaybackService extends Service {
                 exoPlayer.setPlayWhenReady(false);
                 exoPlayer.stop();
             }
-            abandonRadioAudioFocus();
             String id = intent.getStringExtra(EXTRA_STATION_ID);
             String name = intent.getStringExtra(EXTRA_STATION_NAME);
             String freq = intent.getStringExtra(EXTRA_FREQUENCY);
@@ -1053,9 +1271,15 @@ public class RadioPlaybackService extends Service {
             if (stream != null && !stream.isEmpty()) currentStreamUrl = stream;
             if (fallback != null) currentFallbackUrl = fallback;
             currentIsTvAudio = intent.getBooleanExtra(EXTRA_IS_TV_AUDIO, currentIsTvAudio);
+            currentIsYouTube = intent.getBooleanExtra(EXTRA_IS_YOUTUBE, false);
             currentIsPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true);
             currentIsBuffering = intent.getBooleanExtra(EXTRA_IS_BUFFERING, false);
             currentLiveIcyTitle = "";
+            if (currentIsPlaying) {
+                requestRadioAudioFocus();
+            } else {
+                abandonRadioAudioFocus();
+            }
         } else {
             // Sticky restart after OS memory kill: resume last station seamlessly if URL exists
             if (!currentStreamUrl.isEmpty()) {
@@ -1094,6 +1318,31 @@ public class RadioPlaybackService extends Service {
         return (val != null && !val.isEmpty()) ? val : fallback;
     }
 
+    private void parseAndSetYouTubePlaylist(String playlistJson) {
+        ytPlaylistQueue.clear();
+        if (playlistJson == null || playlistJson.isEmpty()) return;
+        try {
+            JSONArray arr = new JSONArray(playlistJson);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.getJSONObject(i);
+                StationEntry e = new StationEntry();
+                e.id = obj.optString("id", "");
+                e.name = obj.optString("name", "YouTube Track");
+                e.frequency = obj.optString("frequency", "96.0 MHz");
+                e.showTitle = obj.optString("showTitle", "YouTube Playlist");
+                e.streamUrl = obj.optString("streamUrl", "");
+                e.fallbackStreamUrl = "";
+                e.isTvAudio = false;
+                e.isYouTube = true;
+                e.youtubeVideoId = obj.optString("youtubeVideoId", "");
+                if (!e.id.isEmpty() && !e.youtubeVideoId.isEmpty()) {
+                    ytPlaylistQueue.add(e);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void parseAndSaveQueue(String queueJson) {
         try {
             JSONArray arr = new JSONArray(queueJson);
@@ -1108,7 +1357,9 @@ public class RadioPlaybackService extends Service {
                 e.streamUrl = obj.optString("streamUrl", "");
                 e.fallbackStreamUrl = obj.optString("fallbackStreamUrl", "");
                 e.isTvAudio = obj.optBoolean("isTvAudio", false);
-                if (!e.id.isEmpty() && !e.streamUrl.isEmpty()) {
+                e.isYouTube = obj.optBoolean("isYouTube", false);
+                e.youtubeVideoId = obj.optString("youtubeVideoId", "");
+                if (!e.id.isEmpty() && (!e.streamUrl.isEmpty() || !e.youtubeVideoId.isEmpty())) {
                     parsed.add(e);
                 }
             }
@@ -1128,6 +1379,8 @@ public class RadioPlaybackService extends Service {
                     currentStreamUrl = first.streamUrl;
                     currentFallbackUrl = first.fallbackStreamUrl;
                     currentIsTvAudio = first.isTvAudio;
+                    currentIsYouTube = first.isYouTube;
+                    currentYoutubeVideoId = first.youtubeVideoId;
                     sCurrentStationId = currentStationId;
                     RadioWidgetProvider.updateAllWidgets(this, currentStationName, currentFrequency, currentIsPlaying, currentIsBuffering);
                 }
@@ -1146,6 +1399,8 @@ public class RadioPlaybackService extends Service {
                 .putString("streamUrl", currentStreamUrl)
                 .putString("fallbackUrl", currentFallbackUrl)
                 .putBoolean("isTvAudio", currentIsTvAudio)
+                .putBoolean("isYouTube", currentIsYouTube)
+                .putString("youtubeVideoId", currentYoutubeVideoId)
                 .apply();
     }
 
@@ -1158,10 +1413,20 @@ public class RadioPlaybackService extends Service {
         currentStreamUrl = prefs.getString("streamUrl", "");
         currentFallbackUrl = prefs.getString("fallbackUrl", "");
         currentIsTvAudio = prefs.getBoolean("isTvAudio", false);
+        currentIsYouTube = prefs.getBoolean("isYouTube", false);
+        currentYoutubeVideoId = prefs.getString("youtubeVideoId", "");
         sCurrentStationId = currentStationId;
         String savedQueue = prefs.getString("queueJson", "");
         if (!savedQueue.isEmpty()) {
             parseAndSaveQueue(savedQueue);
+        }
+        String savedRepeat = prefs.getString("ytPlaylistRepeat", "all");
+        if (savedRepeat != null && !savedRepeat.isEmpty()) {
+            ytPlaylistRepeat = savedRepeat;
+        }
+        String savedYtPlaylist = prefs.getString("ytPlaylistJson", "");
+        if (!savedYtPlaylist.isEmpty()) {
+            parseAndSetYouTubePlaylist(savedYtPlaylist);
         }
     }
 
@@ -1206,6 +1471,10 @@ public class RadioPlaybackService extends Service {
     }
 
     private void emitNativeState(String errorMessage) {
+        emitNativeState(errorMessage, false);
+    }
+
+    private void emitNativeState(String errorMessage, boolean fallbackToWebYouTube) {
         ServiceEventListener listener = sEventListener;
         if (listener != null) {
             listener.onNativeStateChanged(
@@ -1213,7 +1482,8 @@ public class RadioPlaybackService extends Service {
                     currentIsPlaying,
                     currentIsBuffering,
                     currentLiveIcyTitle,
-                    errorMessage
+                    errorMessage,
+                    fallbackToWebYouTube
             );
         }
     }
@@ -1473,6 +1743,10 @@ public class RadioPlaybackService extends Service {
             mediaSession.setActive(false);
             mediaSession.release();
             mediaSession = null;
+        }
+        try {
+            ytExecutor.shutdownNow();
+        } catch (Exception ignored) {
         }
         super.onDestroy();
     }

@@ -49,9 +49,11 @@ export function MiniPlayerBar({
               ) : null}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-              {station.isTvAudio
-                ? `${station.city} · ${station.frequency} MHz · TV Audio`
-                : `${station.city} · ${station.frequency} FM`}
+              {station.isYouTube
+                ? `${station.host} · ${station.frequency} MHz · YT Audio`
+                : station.isTvAudio
+                  ? `${station.city} · ${station.frequency} MHz · TV Audio`
+                  : `${station.city} · ${station.frequency} FM`}
             </p>
           </div>
         </button>
