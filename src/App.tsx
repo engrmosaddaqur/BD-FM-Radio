@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { fmEngine } from './audio/fmEngine';
 import { CarModeModal } from './components/CarModeModal';
+import { ChannelSearchAddCard } from './components/ChannelSearchAddCard';
 import { FMDialTuner } from './components/FMDialTuner';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { RecordingsView } from './components/RecordingsView';
@@ -24,6 +25,7 @@ import { YouTubeAddCard } from './components/YouTubeAddCard';
 import { YouTubePlaylistDeck } from './components/YouTubePlaylistDeck';
 import { STATIONS } from './data/stations';
 import { fetchRemoteChannelUpdates, loadCachedStations } from './services/channelSync';
+import { loadCustomTvStations, saveCustomTvStations } from './services/tvSearchService';
 import {
   FetchedYouTubePlaylist,
   loadCustomYouTubeStations,
@@ -51,25 +53,24 @@ const ALARM_KEY = 'deshwave_alarm_v1';
 
 const DEFAULT_FAVORITES = [
   'radio-foorti-880',
-  'tv-jamuna-882',
-  'tv-channeli-886',
-  'tv-tsports-888',
-  'tv-dbc-904',
   'tv-somoy-910',
+  'tv-ntv-902',
+  'tv-tsports-888',
+  'tv-boishakhi-912',
+  'tv-btv-948',
 ];
 
 const DEFAULT_PRESETS: (string | null)[] = [
   'radio-foorti-880',
   'radio-today-896',
   'betar-dhaka-900',
-  'tv-jamuna-882',
   'tv-somoy-910',
+  'tv-ntv-902',
   'tv-tsports-888',
 ];
 
 type MainTab = 'home' | 'explore' | 'favorites';
 type BroadcastMode = 'fm' | 'tv' | 'youtube';
-type CityFilter = 'All Bangladesh' | 'Dhaka' | 'Chattogram';
 type FavoritesSubTab = 'channels' | 'recordings';
 
 interface RadioBrowserStation {
@@ -100,14 +101,15 @@ function shortenTvLabel(name: string): string {
 }
 
 function getStationBroadcastMode(station: Station): BroadcastMode {
-  if (station.isYouTube) return 'youtube';
   if (station.isTvAudio) return 'tv';
+  if (station.isYouTube) return 'youtube';
   return 'fm';
 }
 
 export default function App() {
   const [stations, setStations] = useState<Station[]>(() => [
     ...loadCachedStations(STATIONS),
+    ...loadCustomTvStations(),
     ...loadCustomYouTubeStations(),
   ]);
   const [activeStation, setActiveStation] = useState<Station>(() => loadCachedStations(STATIONS)[0]);
@@ -127,13 +129,13 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<MainTab>('home');
   const [broadcastMode, setBroadcastMode] = useState<BroadcastMode>('fm');
-  const [cityFilter, setCityFilter] = useState<CityFilter>('All Bangladesh');
   const [favoritesSubTab, setFavoritesSubTab] = useState<FavoritesSubTab>('channels');
   const [searchQuery, setSearchQuery] = useState('');
 
   const [favorites, setFavorites] = useState<string[]>(() => {
     const validIds = new Set([
       ...STATIONS.map((s) => s.id),
+      ...loadCustomTvStations().map((s) => s.id),
       ...loadCustomYouTubeStations().map((s) => s.id),
     ]);
     try {
@@ -149,11 +151,16 @@ export default function App() {
   });
 
   const [presets, setPresets] = useState<(string | null)[]>(() => {
+    const validIds = new Set(STATIONS.map((s) => s.id));
     try {
       const saved = localStorage.getItem(PRESETS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as (string | null)[];
-        if (Array.isArray(parsed) && parsed.length === 6) return parsed;
+        if (Array.isArray(parsed) && parsed.length === 6) {
+          return parsed.map((id, idx) =>
+            id && validIds.has(id) ? id : DEFAULT_PRESETS[idx]
+          );
+        }
       }
     } catch {
       // Ignore
@@ -162,11 +169,14 @@ export default function App() {
   });
 
   const [recentlyPlayed, setRecentlyPlayed] = useState<string[]>(() => {
+    const validIds = new Set(STATIONS.map((s) => s.id));
     try {
       const saved = localStorage.getItem(RECENT_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as string[];
-        if (Array.isArray(parsed)) return parsed.slice(0, 6);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((id) => validIds.has(id)).slice(0, 6);
+        }
       }
     } catch {
       // Ignore
@@ -249,8 +259,10 @@ export default function App() {
       if (res.updated && res.stations.length > 0) {
         setStations((prev) => {
           const remoteIds = new Set(res.stations.map((s) => s.id));
-          const customYt = prev.filter((s) => s.isCustomYouTube && !remoteIds.has(s.id));
-          return [...res.stations, ...customYt];
+          const customItems = prev.filter(
+            (s) => (s.isCustomYouTube || s.isCustomTv) && !remoteIds.has(s.id)
+          );
+          return [...res.stations, ...customItems];
         });
       }
     });
@@ -540,20 +552,7 @@ export default function App() {
 
       const targetMode = getStationBroadcastMode(current);
       const modeList = stations.filter((s) => getStationBroadcastMode(s) === targetMode);
-      const cityList =
-        targetMode === 'youtube' || cityFilter === 'All Bangladesh'
-          ? modeList
-          : modeList.filter((s) =>
-              cityFilter === 'Dhaka'
-                ? s.city.toLowerCase().includes('dhaka')
-                : s.city.toLowerCase().includes('chattogram') ||
-                  s.city.toLowerCase().includes('chittagong')
-            );
-      const pool = cityList.length >= 2 && cityList.some((s) => s.id === current.id)
-        ? cityList
-        : modeList.length > 0
-          ? modeList
-          : stations;
+      const pool = modeList.length > 0 ? modeList : stations;
 
       const sorted = [...pool].sort(
         (a, b) => a.freqValue - b.freqValue || a.name.localeCompare(b.name)
@@ -567,7 +566,7 @@ export default function App() {
           : (idx + direction + sorted.length) % sorted.length;
       handleSelectStation(sorted[nextIndex], true);
     },
-    [stations, cityFilter, handleSelectStation, getPlaylistOrder, handlePlayPlaylistTrack]
+    [stations, handleSelectStation, getPlaylistOrder, handlePlayPlaylistTrack]
   );
 
   const handleTrackEnded = useCallback(() => {
@@ -728,13 +727,35 @@ export default function App() {
     if (res.updated) {
       setStations((prev) => {
         const remoteIds = new Set(res.stations.map((s) => s.id));
-        const customYt = prev.filter((s) => s.isCustomYouTube && !remoteIds.has(s.id));
-        return [...res.stations, ...customYt];
+        const customItems = prev.filter(
+          (s) => (s.isCustomYouTube || s.isCustomTv) && !remoteIds.has(s.id)
+        );
+        return [...res.stations, ...customItems];
       });
       return `Synced ${res.count} live BD channels`;
     }
     return 'Using built-in verified channel catalog';
   };
+
+  const handleAddTvStation = useCallback(
+    (newStation: Station, shouldPlay = true) => {
+      setStations((prev) => {
+        const existing = prev.find(
+          (s) =>
+            s.id === newStation.id ||
+            (s.isTvAudio && s.streamUrl === newStation.streamUrl)
+        );
+        if (existing) return prev;
+        const next = [newStation, ...prev];
+        saveCustomTvStations(next.filter((s) => s.isCustomTv));
+        return next;
+      });
+      if (shouldPlay) {
+        handleSelectStation(newStation, true);
+      }
+    },
+    [handleSelectStation]
+  );
 
   const handleAddYouTubeStation = useCallback(
     (newStation: Station) => {
@@ -756,27 +777,34 @@ export default function App() {
     [handleSelectStation]
   );
 
-  const handleDeleteCustomYouTube = useCallback((stationId: string) => {
-    setStations((prev) => {
-      const next = prev.filter((s) => s.id !== stationId);
-      saveCustomYouTubeStations(next.filter((s) => s.isCustomYouTube));
-      return next;
-    });
-    setFavorites((prev) => prev.filter((id) => id !== stationId));
-    if (activeStationRef.current.id === stationId) {
-      const nextYt = stationsRef.current.find((s) => s.isYouTube && s.id !== stationId);
-      const fallback = nextYt || stationsRef.current[0];
-      if (fallback) {
-        if (isPlayingRef.current) {
-          handleSelectStation(fallback, true);
-        } else {
-          activeStationRef.current = fallback;
-          setActiveStation(fallback);
-          setDialFreq(fallback.freqValue);
+  const handleDeleteCustomStation = useCallback(
+    (stationId: string) => {
+      setStations((prev) => {
+        const next = prev.filter((s) => s.id !== stationId);
+        saveCustomYouTubeStations(next.filter((s) => s.isCustomYouTube));
+        saveCustomTvStations(next.filter((s) => s.isCustomTv));
+        return next;
+      });
+      setFavorites((prev) => prev.filter((id) => id !== stationId));
+      if (activeStationRef.current.id === stationId) {
+        const mode = getStationBroadcastMode(activeStationRef.current);
+        const sameMode = stationsRef.current.find(
+          (s) => getStationBroadcastMode(s) === mode && s.id !== stationId
+        );
+        const fallback = sameMode || stationsRef.current[0];
+        if (fallback) {
+          if (isPlayingRef.current) {
+            handleSelectStation(fallback, true);
+          } else {
+            activeStationRef.current = fallback;
+            setActiveStation(fallback);
+            setDialFreq(fallback.freqValue);
+          }
         }
       }
-    }
-  }, [handleSelectStation]);
+    },
+    [handleSelectStation]
+  );
 
   const handleCreatePlaylist = useCallback((name: string) => {
     const created: YouTubePlaylist = {
@@ -789,6 +817,19 @@ export default function App() {
     };
     setPlaylists((prev) => [created, ...prev]);
     setPlaylistNotice(`Created playlist "${name}".`);
+  }, []);
+
+  const handleCreatePlaylistWithTrack = useCallback((name: string, track: YouTubeTrack) => {
+    const created: YouTubePlaylist = {
+      id: `pl-${Date.now().toString(36)}`,
+      name,
+      tracks: [track],
+      createdAt: Date.now(),
+      repeat: 'all',
+      shuffle: false,
+    };
+    setPlaylists((prev) => [created, ...prev]);
+    setPlaylistNotice(`Created "${name}" and added "${track.title}".`);
   }, []);
 
   const handleDeletePlaylist = useCallback((playlistId: string) => {
@@ -1042,45 +1083,33 @@ export default function App() {
     }
   };
 
-  const matchesCity = useCallback(
-    (s: Station) => {
-      if (cityFilter === 'All Bangladesh') return true;
-      if (cityFilter === 'Dhaka') return s.city.toLowerCase().includes('dhaka');
-      return s.city.toLowerCase().includes('chattogram') || s.city.toLowerCase().includes('chittagong');
-    },
-    [cityFilter]
-  );
-
   const primaryListStations = useMemo(() => {
-    const modeFiltered = stations.filter((s) => getStationBroadcastMode(s) === broadcastMode);
-    if (broadcastMode === 'youtube') return modeFiltered;
-    const cityFiltered = modeFiltered.filter(matchesCity);
-    return cityFiltered.length > 0 ? cityFiltered : modeFiltered;
-  }, [stations, broadcastMode, matchesCity]);
+    return stations.filter((s) => getStationBroadcastMode(s) === broadcastMode);
+  }, [stations, broadcastMode]);
 
   const homePrimaryPreview = useMemo(() => {
     if (broadcastMode === 'youtube') {
       return primaryListStations.slice(0, 6);
     }
     const others = primaryListStations.filter((s) => s.id !== activeStation.id);
-    return (others.length >= 3 ? others : primaryListStations).slice(0, 4);
+    return (others.length >= 3 ? others : primaryListStations).slice(0, 6);
   }, [primaryListStations, activeStation.id, broadcastMode]);
 
   const homeSecondaryStrip = useMemo(() => {
     if (broadcastMode === 'fm') {
       const priorityIds = [
-        'tv-btv-948',
-        'tv-channeli-886',
-        'tv-somoy-910',
         'tv-jamuna-882',
-        'tv-tsports-888',
-        'tv-dbc-904',
-        'tv-banglavision-890',
-        'tv-deshtv-894',
+        'tv-somoy-910',
+        'tv-channel24-894',
+        'tv-channeli-898',
+        'tv-atnbangla-916',
         'tv-ntv-902',
-        'tv-ekattor-914',
-        'tv-atnnews-922',
-        'tv-atnbangla-930',
+        'tv-rtv-920',
+        'tv-ekattor-924',
+        'tv-independent-930',
+        'tv-banglavision-936',
+        'tv-etv-942',
+        'tv-btv-948',
       ];
       const allTv = stations.filter((s) => s.isTvAudio);
       const priority = priorityIds
@@ -1096,7 +1125,6 @@ export default function App() {
     const q = searchQuery.trim().toLowerCase();
     return stations.filter((s) => {
       const matchesMode = getStationBroadcastMode(s) === broadcastMode;
-      const matchesRegion = broadcastMode === 'youtube' ? true : matchesCity(s);
       const matchesQuery =
         !q ||
         s.name.toLowerCase().includes(q) ||
@@ -1104,9 +1132,9 @@ export default function App() {
         s.host.toLowerCase().includes(q) ||
         s.currentShow.toLowerCase().includes(q) ||
         s.frequency.includes(q);
-      return q ? matchesQuery : matchesMode && matchesRegion;
+      return q ? matchesQuery : matchesMode;
     });
-  }, [stations, broadcastMode, matchesCity, searchQuery]);
+  }, [stations, broadcastMode, searchQuery]);
 
   const favoriteStations = useMemo(
     () => stations.filter((s) => favorites.includes(s.id)),
@@ -1270,28 +1298,12 @@ export default function App() {
           </div>
         </div>
 
-        {/* City / Region Filter Row: All Bangladesh | Dhaka | Chattogram */}
-        {activeTab !== 'favorites' && broadcastMode !== 'youtube' && (
-          <div className="grid grid-cols-3 gap-2 max-w-xl mx-auto lg:mx-0">
-            {(['All Bangladesh', 'Dhaka', 'Chattogram'] as const).map((city) => {
-              const active = cityFilter === city;
-              return (
-                <button
-                  key={city}
-                  type="button"
-                  onClick={() => setCityFilter(city)}
-                  className={`min-h-[38px] px-2.5 rounded-full text-xs sm:text-sm font-medium transition-colors whitespace-nowrap truncate ${
-                    active
-                      ? 'bg-emerald-500 text-white shadow-xs'
-                      : 'bg-white dark:bg-[#0B1222] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-white/15 hover:border-emerald-500/50'
-                  }`}
-                >
-                  {city}
-                </button>
-              );
-            })}
-          </div>
-        )}
+        {/* Audio-only YouTube mount kept permanently attached at 2px so playback works without any visible video box */}
+        <div
+          id="bd-fm-yt-audio-mount"
+          aria-hidden="true"
+          className="fixed bottom-0 right-0 w-[2px] h-[2px] opacity-[0.01] pointer-events-none overflow-hidden"
+        />
 
         {/* HOME TAB */}
         {activeTab === 'home' && (
@@ -1382,6 +1394,13 @@ export default function App() {
 
             {/* Right / Bottom: FM Stations + TV Channel Audio + YouTube Radio Strip */}
             <div className="lg:col-span-7 space-y-6">
+              {broadcastMode === 'tv' && (
+                <ChannelSearchAddCard
+                  existingStations={stations}
+                  onAddAndPlay={handleAddTvStation}
+                />
+              )}
+
               {broadcastMode === 'youtube' && (
                 <>
                   <YouTubeAddCard
@@ -1390,6 +1409,7 @@ export default function App() {
                     onAddAndPlay={handleAddYouTubeStation}
                     onImportPlaylist={handleImportYouTubePlaylist}
                     onAddTrackToPlaylist={handleAddTrackToPlaylist}
+                    onCreatePlaylistWithTrack={handleCreatePlaylistWithTrack}
                   />
 
                   <YouTubePlaylistDeck
@@ -1448,7 +1468,11 @@ export default function App() {
                       isFavorite={favorites.includes(station.id)}
                       onSelect={handleToggleStation}
                       onToggleFavorite={handleToggleFavorite}
-                      onDelete={station.isCustomYouTube ? handleDeleteCustomYouTube : undefined}
+                      onDelete={
+                        station.isCustomYouTube || station.isCustomTv
+                          ? handleDeleteCustomStation
+                          : undefined
+                      }
                       onAddToPlaylist={
                         station.isYouTube && station.youtubeVideoId
                           ? (st) => handleAddStationToPlaylist(st)
@@ -1523,6 +1547,13 @@ export default function App() {
         {/* EXPLORE TAB: Full Searchable Channel Directory */}
         {activeTab === 'explore' && (
           <section className="space-y-4">
+            {broadcastMode === 'tv' && (
+              <ChannelSearchAddCard
+                existingStations={stations}
+                onAddAndPlay={handleAddTvStation}
+              />
+            )}
+
             {broadcastMode === 'youtube' && (
               <>
                 <YouTubeAddCard
@@ -1531,6 +1562,7 @@ export default function App() {
                   onAddAndPlay={handleAddYouTubeStation}
                   onImportPlaylist={handleImportYouTubePlaylist}
                   onAddTrackToPlaylist={handleAddTrackToPlaylist}
+                  onCreatePlaylistWithTrack={handleCreatePlaylistWithTrack}
                 />
 
                 <YouTubePlaylistDeck
@@ -1569,7 +1601,7 @@ export default function App() {
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search BD radio, Jamuna TV, T Sports, YouTube, or MHz..."
+                  placeholder="Search BD radio, Somoy TV, T Sports, YouTube, or MHz..."
                   aria-label="Search Bangladesh stations, TV channels, and YouTube"
                   className="w-full min-h-[44px] pl-10 pr-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
                 />
@@ -1610,7 +1642,11 @@ export default function App() {
                     isFavorite={favorites.includes(station.id)}
                     onSelect={handleToggleStation}
                     onToggleFavorite={handleToggleFavorite}
-                    onDelete={station.isCustomYouTube ? handleDeleteCustomYouTube : undefined}
+                    onDelete={
+                      station.isCustomYouTube || station.isCustomTv
+                        ? handleDeleteCustomStation
+                        : undefined
+                    }
                     onAddToPlaylist={
                       station.isYouTube && station.youtubeVideoId
                         ? (st) => handleAddStationToPlaylist(st)
@@ -1676,7 +1712,11 @@ export default function App() {
                       isFavorite
                       onSelect={handleToggleStation}
                       onToggleFavorite={handleToggleFavorite}
-                      onDelete={station.isCustomYouTube ? handleDeleteCustomYouTube : undefined}
+                      onDelete={
+                        station.isCustomYouTube || station.isCustomTv
+                          ? handleDeleteCustomStation
+                          : undefined
+                      }
                     />
                   ))}
                 </div>

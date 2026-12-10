@@ -93,7 +93,7 @@ export function FMDialTuner({
     ((Math.min(MAX_FREQ, Math.max(MIN_FREQ, freq)) - MIN_FREQ) / (MAX_FREQ - MIN_FREQ)) * 100;
 
   return (
-    <div className="relative rounded-3xl overflow-hidden bg-gradient-to-br from-emerald-50 via-white to-slate-50 dark:from-[#0C3527] dark:via-[#081F1C] dark:to-[#07111F] border border-emerald-500/35 dark:border-emerald-400/50 p-4 sm:p-5 shadow-md">
+    <div className="relative rounded-3xl overflow-hidden bg-gradient-to-br from-emerald-50 via-white to-slate-50 dark:from-[#0C3527] dark:via-[#081F1C] dark:to-[#07111F] border border-emerald-500/35 dark:border-emerald-400/50 p-3.5 sm:p-5 shadow-md">
       {/* Subtle emerald wave decoration along bottom edge */}
       <svg
         viewBox="0 0 400 90"
@@ -198,17 +198,17 @@ export function FMDialTuner({
         </div>
 
         {/* Transport Controls Row */}
-        <div className="flex items-center justify-between gap-1.5 pt-1">
+        <div className="flex items-center justify-between gap-1 pt-1">
           {/* Left utilities: Record & Mute */}
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
               onClick={onToggleRecord}
               aria-label={isRecording ? 'Stop recording' : 'Record live broadcast'}
-              className={`min-h-[44px] rounded-full flex items-center justify-center transition-colors ${
+              className={`min-h-[40px] sm:min-h-[44px] rounded-full flex items-center justify-center transition-colors ${
                 isRecording
-                  ? 'px-3 gap-1.5 bg-red-600 text-white'
-                  : 'min-w-[40px] text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10'
+                  ? 'px-2.5 sm:px-3 gap-1.5 bg-red-600 text-white'
+                  : 'min-w-[32px] sm:min-w-[40px] text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10'
               }`}
             >
               {isRecording ? (
@@ -219,7 +219,7 @@ export function FMDialTuner({
                   </span>
                 </>
               ) : (
-                <Disc className="w-5 h-5 text-red-500" aria-hidden="true" />
+                <Disc className="w-4 h-4 sm:w-5 sm:h-5 text-red-500" aria-hidden="true" />
               )}
             </button>
 
@@ -227,7 +227,7 @@ export function FMDialTuner({
               type="button"
               onClick={onToggleMute}
               aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
-              className="min-h-[44px] min-w-[40px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+              className="min-h-[40px] min-w-[32px] sm:min-h-[44px] sm:min-w-[40px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
             >
               {isMuted || volume === 0 ? (
                 <VolumeX className="w-4 h-4 text-red-500" aria-hidden="true" />
@@ -238,12 +238,12 @@ export function FMDialTuner({
           </div>
 
           {/* Center Prev / Play-Pause / Next */}
-          <div className="flex items-center gap-3 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-4 shrink-0">
             <button
               type="button"
               onClick={() => onStepStation(-1)}
               aria-label="Previous station"
-              className="w-11 h-11 rounded-full border-2 border-emerald-500/80 bg-white/70 dark:bg-black/25 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 active:scale-95 transition-all flex items-center justify-center"
+              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full border-2 border-emerald-500/80 bg-white/70 dark:bg-black/25 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 active:scale-95 transition-all flex items-center justify-center"
             >
               <SkipBack className="w-4 h-4 fill-current" aria-hidden="true" />
             </button>
@@ -252,12 +252,12 @@ export function FMDialTuner({
               type="button"
               onClick={onTogglePlay}
               aria-label={isPlaying ? 'Pause radio' : 'Play radio'}
-              className="w-14 h-14 rounded-full bg-emerald-500 hover:bg-emerald-400 text-white shadow-[0_0_24px_rgba(16,185,129,0.45)] active:scale-95 transition-all flex items-center justify-center"
+              className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-emerald-500 hover:bg-emerald-400 text-white shadow-[0_0_24px_rgba(16,185,129,0.45)] active:scale-95 transition-all flex items-center justify-center"
             >
               {isPlaying ? (
-                <Pause className="w-6 h-6 fill-current" aria-hidden="true" />
+                <Pause className="w-5 h-5 sm:w-6 sm:h-6 fill-current" aria-hidden="true" />
               ) : (
-                <Play className="w-6 h-6 fill-current ml-0.5" aria-hidden="true" />
+                <Play className="w-5 h-5 sm:w-6 sm:h-6 fill-current ml-0.5" aria-hidden="true" />
               )}
             </button>
 
@@ -265,19 +265,19 @@ export function FMDialTuner({
               type="button"
               onClick={() => onStepStation(1)}
               aria-label="Next station"
-              className="w-11 h-11 rounded-full border-2 border-emerald-500/80 bg-white/70 dark:bg-black/25 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 active:scale-95 transition-all flex items-center justify-center"
+              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full border-2 border-emerald-500/80 bg-white/70 dark:bg-black/25 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 active:scale-95 transition-all flex items-center justify-center"
             >
               <SkipForward className="w-4 h-4 fill-current" aria-hidden="true" />
             </button>
           </div>
 
           {/* Right utilities: Favorite, Car Mode & Fine Dial */}
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
               onClick={onToggleFavorite}
               aria-label={isFavorite ? 'Remove from favorites' : 'Add to favorites'}
-              className="min-h-[44px] min-w-[38px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+              className="min-h-[40px] min-w-[30px] sm:min-h-[44px] sm:min-w-[38px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
             >
               <Heart
                 className={`w-4 h-4 transition-colors ${
@@ -292,7 +292,7 @@ export function FMDialTuner({
               onClick={onOpenCarMode}
               aria-label="Open Car and Pocket Mode"
               title="Car & Pocket Mode"
-              className="min-h-[44px] min-w-[38px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+              className="min-h-[40px] min-w-[30px] sm:min-h-[44px] sm:min-w-[38px] rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
             >
               <Car className="w-4 h-4" aria-hidden="true" />
             </button>
@@ -302,7 +302,7 @@ export function FMDialTuner({
               onClick={() => setShowFineDial((prev) => !prev)}
               aria-label="Toggle frequency tuner and volume"
               aria-expanded={showFineDial}
-              className={`min-h-[44px] min-w-[38px] rounded-full flex items-center justify-center transition-colors ${
+              className={`min-h-[40px] min-w-[30px] sm:min-h-[44px] sm:min-w-[38px] rounded-full flex items-center justify-center transition-colors ${
                 showFineDial
                   ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10'

@@ -41,6 +41,7 @@ export interface Station {
   description: string;
   isCommunityFeed?: boolean;
   isTvAudio?: boolean;
+  isCustomTv?: boolean;
   isYouTube?: boolean;
   youtubeVideoId?: string;
   youtubePlaylistId?: string;
@@ -68,18 +69,6 @@ export interface YouTubePlaylist {
   repeat?: 'all' | 'one' | 'off';
 }
 
-export interface ScheduleSlot {
-  id: string;
-  stationId: string;
-  stationName: string;
-  frequency: string;
-  timeRange: string;
-  showTitle: string;
-  host: string;
-  dayType: 'Daily' | 'Weekdays' | 'Weekends';
-  genre: GenreName;
-}
-
 export interface RecordingItem {
   id: string;
   stationId: string;
@@ -92,7 +81,5 @@ export interface RecordingItem {
   mimeType: string;
   blob: Blob;
 }
-
-export type NavTab = 'tuner' | 'stations' | 'recordings' | 'schedule' | 'favorites';
 
 export type AudioSourceMode = 'auto' | 'studio-synth';

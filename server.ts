@@ -63,7 +63,12 @@ function pipeHlsAudioOnly(targetUrl: string, req: express.Request, res: express.
   try {
     const parsedHost = new URL(targetUrl).hostname.toLowerCase();
     if (parsedHost.endsWith('emonsa4.workers.dev')) {
-      ffArgs.push('-headers', 'Referer: https://obiramtvlive.pages.dev/\r\n');
+      ffArgs.push(
+        '-headers',
+        'Referer: https://obiramtvlive.pages.dev/\r\nOrigin: https://obiramtvlive.pages.dev\r\n'
+      );
+    } else if (parsedHost.endsWith('jagobd.com.bd') || parsedHost.includes('jagobd')) {
+      ffArgs.push('-headers', 'Referer: https://www.jagobd.com/\r\n');
     }
   } catch {
     // Ignore URL parse error
@@ -208,7 +213,6 @@ async function startServer() {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
           Accept: 'audio/*, */*',
-          'Icy-MetaData': '0',
         },
         redirect: 'follow',
       });
@@ -240,6 +244,398 @@ async function startServer() {
         res.status(502).json({ error: 'Could not connect to FM stream' });
       } else if (!res.writableEnded) {
         res.end();
+      }
+    }
+  });
+
+  // Cached IPTV directory search for adding live TV channels in audio-only radio mode
+  interface TvDirectoryItem {
+    id: string;
+    name: string;
+    category: string;
+    country: string;
+    streamUrl: string;
+    logoUrl: string;
+    searchText: string;
+    isBanglaPriority: boolean;
+  }
+
+  let tvDirectoryCache: { fetchedAt: number; items: TvDirectoryItem[] } | null = null;
+  let tvDirectoryFetchPromise: Promise<TvDirectoryItem[]> | null = null;
+
+  function parseM3uPlaylist(
+    m3uText: string,
+    defaultCountry: string,
+    priority: boolean
+  ): TvDirectoryItem[] {
+    const lines = m3uText.split(/\r?\n/);
+    const out: TvDirectoryItem[] = [];
+    let currentMeta: {
+      name: string;
+      category: string;
+      logoUrl: string;
+      tvgId: string;
+    } | null = null;
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith('#EXTINF:')) {
+        const commaIdx = line.lastIndexOf(',');
+        const name = (commaIdx !== -1 ? line.slice(commaIdx + 1) : 'Live TV')
+          .replace(/\s*\(\d+p\)\s*/gi, ' ')
+          .replace(/\s*\[Not 24\/7\]\s*/gi, '')
+          .trim();
+        const groupMatch = line.match(/group-title="([^"]*)"/i);
+        const logoMatch = line.match(/tvg-logo="([^"]*)"/i);
+        const idMatch = line.match(/tvg-id="([^"]*)"/i);
+        currentMeta = {
+          name: name || 'Live TV Channel',
+          category: (groupMatch?.[1] || 'General').split(';')[0].trim() || 'General',
+          logoUrl: logoMatch?.[1]?.trim() || '',
+          tvgId: idMatch?.[1]?.trim() || '',
+        };
+      } else if (!line.startsWith('#') && currentMeta) {
+        if (/^https?:\/\//i.test(line)) {
+          const idSlug = `${currentMeta.tvgId || currentMeta.name}-${line}`
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .slice(0, 64);
+          out.push({
+            id: `tv-dir-${idSlug}`,
+            name: currentMeta.name,
+            category: currentMeta.category,
+            country: defaultCountry,
+            streamUrl: line,
+            logoUrl: currentMeta.logoUrl,
+            searchText: `${currentMeta.name} ${currentMeta.category} ${currentMeta.tvgId} ${defaultCountry}`.toLowerCase(),
+            isBanglaPriority: priority,
+          });
+        }
+        currentMeta = null;
+      }
+    }
+    return out;
+  }
+
+  async function loadTvDirectory(): Promise<TvDirectoryItem[]> {
+    const now = Date.now();
+    if (tvDirectoryCache && now - tvDirectoryCache.fetchedAt < 15 * 60 * 1000) {
+      return tvDirectoryCache.items;
+    }
+    if (tvDirectoryFetchPromise) {
+      return tvDirectoryFetchPromise;
+    }
+
+    tvDirectoryFetchPromise = (async () => {
+      const merged: TvDirectoryItem[] = [];
+      const seenUrls = new Set<string>();
+
+      try {
+        const localJsonPath = path.resolve(process.cwd(), 'public', 'channels.json');
+        if (fs.existsSync(localJsonPath)) {
+          const parsedJson = JSON.parse(fs.readFileSync(localJsonPath, 'utf8')) as {
+            stations?: Array<{
+              id: string;
+              name: string;
+              genre?: string;
+              city?: string;
+              streamUrl?: string;
+              isTvAudio?: boolean;
+            }>;
+          };
+          for (const st of parsedJson.stations ?? []) {
+            if (!st.isTvAudio || !st.streamUrl || seenUrls.has(st.streamUrl)) continue;
+            seenUrls.add(st.streamUrl);
+            merged.push({
+              id: `tv-dir-local-${st.id}`,
+              name: st.name.replace(/\s+Audio$/i, ''),
+              category: st.genre || 'Bangladesh TV',
+              country: st.city || 'Bangladesh',
+              streamUrl: st.streamUrl,
+              logoUrl: '',
+              searchText: `${st.name} ${st.genre ?? ''} ${st.city ?? ''} bangladesh tv`.toLowerCase(),
+              isBanglaPriority: true,
+            });
+          }
+        }
+      } catch {
+        // Ignore local manifest parse errors
+      }
+
+      const sources: Array<{ url: string; label: string; priority: boolean }> = [
+        { url: 'https://iptv-org.github.io/iptv/countries/bd.m3u', label: 'Bangladesh', priority: true },
+        { url: 'https://iptv-org.github.io/iptv/languages/ben.m3u', label: 'Bangla', priority: true },
+        { url: 'https://iptv-org.github.io/iptv/index.m3u', label: 'Global TV', priority: false },
+      ];
+
+      for (const src of sources) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 9000);
+        try {
+          const resp = await fetch(src.url, { signal: controller.signal });
+          clearTimeout(timeout);
+          if (!resp.ok) continue;
+          const text = await resp.text();
+          const parsed = parseM3uPlaylist(text, src.label, src.priority);
+          for (const item of parsed) {
+            if (seenUrls.has(item.streamUrl)) continue;
+            seenUrls.add(item.streamUrl);
+            merged.push(item);
+          }
+        } catch {
+          clearTimeout(timeout);
+        }
+      }
+
+      if (merged.length > 0) {
+        tvDirectoryCache = { fetchedAt: Date.now(), items: merged };
+      }
+      tvDirectoryFetchPromise = null;
+      return merged;
+    })();
+
+    return tvDirectoryFetchPromise;
+  }
+
+  app.get('/api/tv-search', async (req, res) => {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+    if (!rawQuery) {
+      res.status(400).json({ error: 'Missing TV search query', results: [] });
+      return;
+    }
+
+    try {
+      const directory = await loadTvDirectory();
+      const tokens = rawQuery.toLowerCase().split(/\s+/).filter(Boolean);
+      const scored: Array<{ score: number; item: TvDirectoryItem }> = [];
+
+      for (const item of directory) {
+        const lowerName = item.name.toLowerCase();
+        const matchesAll = tokens.every((t) => item.searchText.includes(t));
+        if (!matchesAll) continue;
+        let score = 0;
+        if (lowerName === rawQuery.toLowerCase()) score += 100;
+        if (lowerName.startsWith(tokens[0])) score += 35;
+        if (item.isBanglaPriority) score += 25;
+        if (item.streamUrl.startsWith('https://')) score += 10;
+        scored.push({ score, item });
+      }
+
+      scored.sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name));
+
+      const results = scored.slice(0, 18).map(({ item }) => ({
+        id: item.id,
+        name: item.name,
+        category: item.category,
+        country: item.country,
+        streamUrl: item.streamUrl,
+        logoUrl: item.logoUrl,
+      }));
+
+      res.json({ results });
+    } catch {
+      res.status(502).json({ error: 'TV directory unavailable', results: [] });
+    }
+  });
+
+  // Cached capability check so web clients know immediately whether direct YouTube audio works on this host
+  let ytCapabilityCache: { checkedAt: number; supported: boolean } | null = null;
+  let ytCapabilityProbe: Promise<boolean> | null = null;
+
+  const probeYtCapability = async (): Promise<boolean> => {
+    if (ytCapabilityCache && Date.now() - ytCapabilityCache.checkedAt < 30 * 60 * 1000) {
+      return ytCapabilityCache.supported;
+    }
+    if (ytCapabilityProbe) return ytCapabilityProbe;
+    ytCapabilityProbe = (async () => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2200);
+      try {
+        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST',
+          signal: ctrl.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent':
+              'com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12; en_US) gzip',
+            'X-YouTube-Client-Name': '28',
+            'X-YouTube-Client-Version': '1.62.27',
+          },
+          body: JSON.stringify({
+            videoId: 'jfKfPfyJRdk',
+            context: {
+              client: {
+                clientName: 'ANDROID_VR',
+                clientVersion: '1.62.27',
+                androidSdkVersion: 32,
+                hl: 'en',
+                gl: 'US',
+              },
+            },
+          }),
+        });
+        clearTimeout(timer);
+        if (!resp.ok) {
+          ytCapabilityCache = { checkedAt: Date.now(), supported: false };
+          return false;
+        }
+        const payload = (await resp.json()) as {
+          playabilityStatus?: { status?: string };
+          streamingData?: { hlsManifestUrl?: string; adaptiveFormats?: unknown[] };
+        };
+        const supported =
+          payload.playabilityStatus?.status === 'OK' &&
+          Boolean(
+            payload.streamingData?.hlsManifestUrl ||
+              (payload.streamingData?.adaptiveFormats?.length ?? 0) > 0
+          );
+        ytCapabilityCache = { checkedAt: Date.now(), supported };
+        return supported;
+      } catch {
+        clearTimeout(timer);
+        ytCapabilityCache = { checkedAt: Date.now(), supported: false };
+        return false;
+      } finally {
+        ytCapabilityProbe = null;
+      }
+    })();
+    return ytCapabilityProbe;
+  };
+
+  void probeYtCapability();
+
+  app.get('/api/yt-capability', async (_req, res) => {
+    const supported = await probeYtCapability();
+    res.json({ supported });
+  });
+
+  // Fast-fail native audio extractor for YouTube when running on non-blocked/residential hosts
+  app.get('/api/yt-audio', async (req, res) => {
+    const rawId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(rawId)) {
+      res.status(400).json({ error: 'Invalid YouTube video ID' });
+      return;
+    }
+
+    if (
+      ytCapabilityCache &&
+      !ytCapabilityCache.supported &&
+      Date.now() - ytCapabilityCache.checkedAt < 30 * 60 * 1000
+    ) {
+      res.status(503).json({ error: 'Direct YouTube audio unavailable on server IP' });
+      return;
+    }
+
+    try {
+      let visitorData = '';
+      try {
+        const embedCtrl = new AbortController();
+        const embedTimer = setTimeout(() => embedCtrl.abort(), 2000);
+        const embedResp = await fetch(`https://www.youtube.com/embed/${rawId}`, {
+          signal: embedCtrl.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+          },
+        });
+        clearTimeout(embedTimer);
+        if (embedResp.ok) {
+          const html = await embedResp.text();
+          const m = html.match(/"visitorData"\s*:\s*"([^"]+)"/);
+          if (m?.[1]) visitorData = m[1];
+        }
+      } catch {
+        // Proceed without visitorData
+      }
+
+      const clients = [
+        {
+          clientName: 'ANDROID_VR',
+          clientVersion: '1.62.27',
+          androidSdkVersion: 32,
+          userAgent: 'com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12; en_US) gzip',
+          clientId: '28',
+        },
+        {
+          clientName: 'IOS',
+          clientVersion: '20.10.4',
+          userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)',
+          clientId: '5',
+        },
+      ];
+
+      const tryClient = async (c: (typeof clients)[number]): Promise<string | null> => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 2000);
+        try {
+          const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+            method: 'POST',
+            signal: ctrl.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': c.userAgent,
+              'X-YouTube-Client-Name': c.clientId,
+              'X-YouTube-Client-Version': c.clientVersion,
+              ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+            },
+            body: JSON.stringify({
+              videoId: rawId,
+              context: {
+                client: {
+                  clientName: c.clientName,
+                  clientVersion: c.clientVersion,
+                  hl: 'en',
+                  gl: 'US',
+                  ...(c.androidSdkVersion ? { androidSdkVersion: c.androidSdkVersion } : {}),
+                  ...(visitorData ? { visitorData } : {}),
+                },
+              },
+            }),
+          });
+          clearTimeout(timer);
+          if (!resp.ok) return null;
+          const payload = (await resp.json()) as {
+            playabilityStatus?: { status?: string };
+            streamingData?: {
+              hlsManifestUrl?: string;
+              adaptiveFormats?: Array<{ mimeType?: string; url?: string; bitrate?: number }>;
+              formats?: Array<{ mimeType?: string; url?: string; bitrate?: number }>;
+            };
+          };
+          if (payload.playabilityStatus?.status !== 'OK' && payload.playabilityStatus?.status !== 'LIVE_STREAM_OFFLINE') {
+            return null;
+          }
+          const audioFormats = (payload.streamingData?.adaptiveFormats ?? [])
+            .filter((f) => typeof f.url === 'string' && f.mimeType?.startsWith('audio/'))
+            .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
+          const candidate =
+            audioFormats[0]?.url ||
+            payload.streamingData?.hlsManifestUrl ||
+            payload.streamingData?.formats?.find((f) => typeof f.url === 'string')?.url ||
+            '';
+          if (candidate && isAllowedPublicStreamUrl(candidate)) {
+            return candidate;
+          }
+          return null;
+        } catch {
+          clearTimeout(timer);
+          return null;
+        }
+      };
+
+      const clientResults = await Promise.all(clients.map((c) => tryClient(c)));
+      const resolvedAudioUrl = clientResults.find((u): u is string => Boolean(u)) || '';
+
+      if (!resolvedAudioUrl) {
+        res.status(503).json({ error: 'Direct YouTube audio unavailable on server IP' });
+        return;
+      }
+
+      pipeHlsAudioOnly(resolvedAudioUrl, req, res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(503).json({ error: 'Direct YouTube audio unavailable' });
       }
     }
   });

@@ -1,5 +1,7 @@
 package com.deshwave.fm;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -11,14 +13,17 @@ import org.json.JSONObject;
 public final class YouTubeStreamResolver {
 
     private static final MediaType JSON_TYPE = MediaType.get("application/json; charset=utf-8");
+    private static final Pattern VISITOR_PATTERN = Pattern.compile("\"visitorData\"\\s*:\\s*\"([^\"]+)\"");
 
     public static class ResolvedAudio {
         public final String streamUrl;
         public final String title;
+        public final String userAgent;
 
-        public ResolvedAudio(String streamUrl, String title) {
+        public ResolvedAudio(String streamUrl, String title, String userAgent) {
             this.streamUrl = streamUrl;
             this.title = title;
+            this.userAgent = userAgent;
         }
     }
 
@@ -29,25 +34,30 @@ public final class YouTubeStreamResolver {
             return null;
         }
         String cleanId = videoId.trim();
+        String visitorData = fetchVisitorData(client, cleanId);
 
         // 1. ANDROID_VR provides direct ExoPlayer-compatible streams without signature ciphers
         ResolvedAudio vrResult = tryClient(
                 client,
                 cleanId,
+                visitorData,
                 "ANDROID_VR",
-                "1.61.48",
-                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 13; en_US) gzip",
-                33
+                "1.62.27",
+                "28",
+                "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12; en_US) gzip",
+                32
         );
         if (vrResult != null) return vrResult;
 
-        // 2. IOS client often provides HLS audio manifests cleanly for live streams
+        // 2. IOS client provides HLS audio manifests cleanly for live & VOD streams
         ResolvedAudio iosResult = tryClient(
                 client,
                 cleanId,
+                visitorData,
                 "IOS",
-                "19.45.4",
-                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X;)",
+                "20.10.4",
+                "5",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)",
                 0
         );
         if (iosResult != null) return iosResult;
@@ -56,22 +66,59 @@ public final class YouTubeStreamResolver {
         ResolvedAudio androidResult = tryClient(
                 client,
                 cleanId,
+                visitorData,
                 "ANDROID",
-                "19.45.36",
-                "com.google.android.youtube/19.45.36 (Linux; U; Android 14) gzip",
+                "20.10.38",
+                "3",
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
                 34
         );
         if (androidResult != null) return androidResult;
 
-        // 4. Public Piped fallback for resilient mobile resolution
+        // 4. ANDROID_MUSIC client for music videos & mixes
+        ResolvedAudio musicResult = tryClient(
+                client,
+                cleanId,
+                visitorData,
+                "ANDROID_MUSIC",
+                "8.05.51",
+                "21",
+                "com.google.android.apps.youtube.music/8.05.51 (Linux; U; Android 14) gzip",
+                34
+        );
+        if (musicResult != null) return musicResult;
+
+        // 5. Public Piped fallback
         return tryPiped(client, cleanId);
+    }
+
+    private static String fetchVisitorData(OkHttpClient client, String videoId) {
+        try {
+            Request req = new Request.Builder()
+                    .url("https://www.youtube.com/embed/" + videoId)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+                    .build();
+            try (Response resp = client.newCall(req).execute()) {
+                if (resp.isSuccessful() && resp.body() != null) {
+                    String html = resp.body().string();
+                    Matcher m = VISITOR_PATTERN.matcher(html);
+                    if (m.find()) {
+                        return m.group(1);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
     }
 
     private static ResolvedAudio tryClient(
             OkHttpClient client,
             String videoId,
+            String visitorData,
             String clientName,
             String clientVersion,
+            String clientIdHeader,
             String userAgent,
             int androidSdk
     ) {
@@ -84,18 +131,30 @@ public final class YouTubeStreamResolver {
             if (androidSdk > 0) {
                 clientObj.put("androidSdkVersion", androidSdk);
             }
+            if (visitorData != null && !visitorData.isEmpty()) {
+                clientObj.put("visitorData", visitorData);
+            }
 
             JSONObject context = new JSONObject();
             context.put("client", clientObj);
 
             JSONObject payload = new JSONObject();
             payload.put("videoId", videoId);
+            payload.put("contentCheckOk", true);
+            payload.put("racyCheckOk", true);
             payload.put("context", context);
 
-            Request request = new Request.Builder()
+            Request.Builder reqBuilder = new Request.Builder()
                     .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                     .header("User-Agent", userAgent)
                     .header("Content-Type", "application/json")
+                    .header("X-YouTube-Client-Name", clientIdHeader)
+                    .header("X-YouTube-Client-Version", clientVersion);
+            if (visitorData != null && !visitorData.isEmpty()) {
+                reqBuilder.header("X-Goog-Visitor-Id", visitorData);
+            }
+
+            Request request = reqBuilder
                     .post(RequestBody.create(payload.toString(), JSON_TYPE))
                     .build();
 
@@ -118,7 +177,7 @@ public final class YouTubeStreamResolver {
 
                 String hls = streamingData.optString("hlsManifestUrl", "");
                 if (!hls.isEmpty()) {
-                    return new ResolvedAudio(hls, title);
+                    return new ResolvedAudio(hls, title, userAgent);
                 }
 
                 JSONArray adaptive = streamingData.optJSONArray("adaptiveFormats");
@@ -140,7 +199,7 @@ public final class YouTubeStreamResolver {
                         }
                     }
                     if (bestUrl != null) {
-                        return new ResolvedAudio(bestUrl, title);
+                        return new ResolvedAudio(bestUrl, title, userAgent);
                     }
                 }
 
@@ -151,7 +210,7 @@ public final class YouTubeStreamResolver {
                         if (fmt == null) continue;
                         String url = fmt.optString("url", "");
                         if (!url.isEmpty()) {
-                            return new ResolvedAudio(url, title);
+                            return new ResolvedAudio(url, title, userAgent);
                         }
                     }
                 }
@@ -178,7 +237,7 @@ public final class YouTubeStreamResolver {
                     String title = json.optString("title", "");
                     String hls = json.optString("hls", "");
                     if (!hls.isEmpty()) {
-                        return new ResolvedAudio(hls, title);
+                        return new ResolvedAudio(hls, title, null);
                     }
                     JSONArray audioStreams = json.optJSONArray("audioStreams");
                     if (audioStreams == null) continue;
@@ -199,7 +258,7 @@ public final class YouTubeStreamResolver {
                         }
                     }
                     if (bestUrl != null) {
-                        return new ResolvedAudio(bestUrl, title);
+                        return new ResolvedAudio(bestUrl, title, null);
                     }
                 }
             } catch (Exception ignored) {

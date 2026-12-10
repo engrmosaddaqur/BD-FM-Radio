@@ -79,35 +79,66 @@ export class YouTubeAudioDriver {
     this.clearReadyTimeout();
     this.player = null;
     this.playerReady = false;
-    const container = document.getElementById('bd-fm-yt-audio-wrap');
-    if (container && container.parentNode) {
-      container.parentNode.removeChild(container);
+    const host = document.getElementById('bd-fm-yt-audio-host');
+    if (host && host.parentNode) {
+      host.parentNode.removeChild(host);
+    }
+    const fallbackWrap = document.getElementById('bd-fm-yt-audio-wrap');
+    if (fallbackWrap && fallbackWrap.parentNode) {
+      fallbackWrap.parentNode.removeChild(fallbackWrap);
     }
   }
 
   private ensureHostElement(): string {
     const id = 'bd-fm-yt-audio-host';
+    const mountSlot = document.getElementById('bd-fm-yt-audio-mount');
+    if (mountSlot) {
+      let target = document.getElementById(id);
+      if (!target || target.parentNode !== mountSlot) {
+        mountSlot.innerHTML = '';
+        target = document.createElement('div');
+        target.id = id;
+        target.style.width = '100%';
+        target.style.height = '100%';
+        mountSlot.appendChild(target);
+      }
+      return id;
+    }
+
     let container = document.getElementById('bd-fm-yt-audio-wrap');
     if (!container) {
       container = document.createElement('div');
       container.id = 'bd-fm-yt-audio-wrap';
-      container.setAttribute('aria-hidden', 'true');
       container.style.position = 'fixed';
-      container.style.right = '0px';
-      container.style.bottom = '0px';
-      container.style.width = '1px';
-      container.style.height = '1px';
-      container.style.opacity = '0.001';
+      container.style.bottom = '0';
+      container.style.right = '0';
+      container.style.width = '2px';
+      container.style.height = '2px';
+      container.style.opacity = '0.01';
       container.style.pointerEvents = 'none';
       container.style.overflow = 'hidden';
-      container.style.zIndex = '1';
 
       const target = document.createElement('div');
       target.id = id;
+      target.style.width = '100%';
+      target.style.height = '100%';
       container.appendChild(target);
       document.body.appendChild(container);
     }
     return id;
+  }
+
+  preload(): void {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    void this.loadApi()
+      .then((YT) => {
+        if (!this.player) {
+          this.createPlayerInstance(YT, undefined, true);
+        }
+      })
+      .catch(() => {
+        // Retry lazily when user taps Play
+      });
   }
 
   private loadApi(): Promise<YTGlobal> {
@@ -172,36 +203,14 @@ export class YouTubeAudioDriver {
     }
   }
 
-  async play(req: YouTubePlayRequest): Promise<void> {
-    const token = ++this.activeToken;
-    this.pendingRequest = req;
-    this.callbacks.onState('buffering', null);
-
-    let YT: YTGlobal;
-    try {
-      YT = await this.loadApi();
-    } catch (err) {
-      if (token === this.activeToken) {
-        this.callbacks.onError((err as Error)?.message || 'YouTube player failed to load.');
-      }
-      return;
-    }
-
-    if (token !== this.activeToken) return;
-
-    if (this.player && this.playerReady) {
-      this.applyRequest(this.player, req);
-      return;
-    }
-
-    if (this.player && !this.playerReady) {
-      // Wait for existing onReady (bounded by readyTimeoutId) to consume updated this.pendingRequest
-      return;
-    }
-
+  private createPlayerInstance(
+    YT: YTGlobal,
+    initialReq?: YouTubePlayRequest,
+    isPrewarm = false
+  ) {
     const hostId = this.ensureHostElement();
     const playerVars: Record<string, string | number> = {
-      autoplay: 1,
+      autoplay: isPrewarm ? 0 : 1,
       controls: 0,
       disablekb: 1,
       enablejsapi: 1,
@@ -214,29 +223,32 @@ export class YouTubeAudioDriver {
     if (window.location.origin && window.location.origin.startsWith('http')) {
       playerVars.origin = window.location.origin;
     }
-    if (req.playlistId) {
+    if (initialReq?.playlistId) {
       playerVars.listType = 'playlist';
-      playerVars.list = req.playlistId;
-    } else if (req.searchQuery) {
+      playerVars.list = initialReq.playlistId;
+    } else if (initialReq?.searchQuery) {
       playerVars.listType = 'search';
-      playerVars.list = req.searchQuery;
+      playerVars.list = initialReq.searchQuery;
     }
 
+    const token = this.activeToken;
     this.clearReadyTimeout();
-    this.readyTimeoutId = window.setTimeout(() => {
-      this.readyTimeoutId = null;
-      if (!this.playerReady) {
-        this.destroyHostElement();
-        if (this.activeToken === token && this.pendingRequest) {
-          this.callbacks.onError('YouTube player took too long to initialize.');
+    if (!isPrewarm) {
+      this.readyTimeoutId = window.setTimeout(() => {
+        this.readyTimeoutId = null;
+        if (!this.playerReady) {
+          this.destroyHostElement();
+          if (this.activeToken === token && this.pendingRequest) {
+            this.callbacks.onError('YouTube player took too long to initialize.');
+          }
         }
-      }
-    }, 6500);
+      }, 6500);
+    }
 
     this.player = new YT.Player(hostId, {
-      width: 220,
-      height: 160,
-      videoId: req.videoId,
+      width: '100%',
+      height: '100%',
+      videoId: initialReq?.videoId,
       playerVars,
       events: {
         onReady: (ev) => {
@@ -252,7 +264,7 @@ export class YouTubeAudioDriver {
           if (!S) return;
           if (ev.data === S.BUFFERING) {
             this.callbacks.onState('buffering', null);
-          } else if (ev.data === S.CUED) {
+          } else if (ev.data === S.CUED || ev.data === S.UNSTARTED) {
             if (this.pendingRequest) {
               try {
                 ev.target.playVideo();
@@ -270,7 +282,7 @@ export class YouTubeAudioDriver {
           }
         },
         onError: (ev) => {
-          if (this.activeToken === 0) return;
+          if (this.activeToken === 0 || !this.pendingRequest) return;
           const msg =
             ev.data === 101 || ev.data === 150
               ? 'This YouTube owner disabled audio embedding — try another YouTube channel.'
@@ -281,6 +293,45 @@ export class YouTubeAudioDriver {
         },
       },
     });
+  }
+
+  play(req: YouTubePlayRequest): void {
+    const token = ++this.activeToken;
+    this.pendingRequest = req;
+    this.callbacks.onState('buffering', null);
+
+    // Synchronous path when API & prewarmed player are already ready (preserves mobile tap gesture)
+    if (this.player && this.playerReady) {
+      this.applyRequest(this.player, req);
+      return;
+    }
+
+    if (window.YT?.Player) {
+      if (this.player && !this.playerReady) {
+        // Wait for existing onReady to consume updated this.pendingRequest
+        return;
+      }
+      this.createPlayerInstance(window.YT, req, false);
+      return;
+    }
+
+    void this.loadApi()
+      .then((YT) => {
+        if (token !== this.activeToken) return;
+        if (this.player && this.playerReady) {
+          this.applyRequest(this.player, req);
+          return;
+        }
+        if (this.player && !this.playerReady) {
+          return;
+        }
+        this.createPlayerInstance(YT, req, false);
+      })
+      .catch((err) => {
+        if (token === this.activeToken) {
+          this.callbacks.onError((err as Error)?.message || 'YouTube player failed to load.');
+        }
+      });
   }
 
   pause() {

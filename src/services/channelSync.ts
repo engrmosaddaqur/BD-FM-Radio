@@ -1,7 +1,7 @@
 import { APP_VERSION } from '../audio/fmEngine';
 import { Station } from '../types/radio';
 
-const REMOTE_CHANNELS_CACHE_KEY = 'deshwave_remote_channels_v1';
+const REMOTE_CHANNELS_CACHE_KEY = 'deshwave_remote_channels_v3';
 const REMOTE_CHANNELS_URL =
   'https://raw.githubusercontent.com/engrmosaddaqur/BD-FM-Radio/main/public/channels.json';
 const GITHUB_LATEST_RELEASE_API =
@@ -40,10 +40,12 @@ function normalizeStationList(base: Station[], remote: Station[]): Station[] {
 
 export function loadCachedStations(baseStations: Station[]): Station[] {
   try {
+    localStorage.removeItem('deshwave_remote_channels_v1');
+    localStorage.removeItem('deshwave_remote_channels_v2');
     const raw = localStorage.getItem(REMOTE_CHANNELS_CACHE_KEY);
     if (!raw) return baseStations;
     const parsed = JSON.parse(raw) as RemoteChannelsManifest;
-    if (Array.isArray(parsed?.stations) && parsed.stations.length > 0) {
+    if ((parsed?.version ?? 1) >= 3 && Array.isArray(parsed?.stations) && parsed.stations.length > 0) {
       return normalizeStationList(baseStations, parsed.stations);
     }
   } catch {
@@ -67,7 +69,11 @@ export async function fetchRemoteChannelUpdates(
       throw new Error(`HTTP ${res.status}`);
     }
     const manifest = (await res.json()) as RemoteChannelsManifest;
-    if (!Array.isArray(manifest?.stations) || manifest.stations.length === 0) {
+    if (
+      (manifest?.version ?? 1) < 3 ||
+      !Array.isArray(manifest?.stations) ||
+      manifest.stations.length === 0
+    ) {
       return { stations: baseStations, updated: false, count: baseStations.length };
     }
     try {

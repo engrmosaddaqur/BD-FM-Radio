@@ -56,6 +56,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
+import okhttp3.Request;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -227,6 +228,8 @@ public class RadioPlaybackService extends Service {
     private MediaSession mediaSession;
     private ExoPlayer exoPlayer;
     private OkHttpClient okHttpClient;
+    private OkHttpClient streamOkHttpClient;
+    private volatile String dynamicStreamUserAgent = STREAM_USER_AGENT;
     private LoudnessEnhancer loudnessEnhancer;
     private Equalizer equalizer;
     private int attachedAudioSessionId = C.AUDIO_SESSION_ID_UNSET;
@@ -521,12 +524,39 @@ public class RadioPlaybackService extends Service {
         return okHttpClient;
     }
 
+    private OkHttpClient ensureStreamOkHttpClient() {
+        if (streamOkHttpClient == null) {
+            ensureOkHttpClient();
+            streamOkHttpClient = okHttpClient.newBuilder()
+                    .addInterceptor(chain -> {
+                        Request original = chain.request();
+                        String host = original.url().host().toLowerCase();
+                        Request.Builder b = original.newBuilder();
+                        if ((host.endsWith("googlevideo.com") || host.contains("youtube.com"))
+                                && dynamicStreamUserAgent != null
+                                && !dynamicStreamUserAgent.isEmpty()) {
+                            b.header("User-Agent", dynamicStreamUserAgent);
+                        } else if (host.endsWith("emonsa4.workers.dev")) {
+                            b.header("User-Agent", STREAM_USER_AGENT);
+                            b.header("Referer", "https://obiramtvlive.pages.dev/");
+                            b.header("Origin", "https://obiramtvlive.pages.dev");
+                        } else if (host.endsWith("jagobd.com.bd") || host.contains("jagobd")) {
+                            b.header("User-Agent", STREAM_USER_AGENT);
+                            b.header("Referer", "https://www.jagobd.com/");
+                        }
+                        return chain.proceed(b.build());
+                    })
+                    .build();
+        }
+        return streamOkHttpClient;
+    }
+
     private void ensureExoPlayer() {
         if (exoPlayer != null) return;
 
-        ensureOkHttpClient();
+        ensureStreamOkHttpClient();
 
-        final OkHttpDataSource.Factory okHttpFactory = new OkHttpDataSource.Factory(okHttpClient)
+        final OkHttpDataSource.Factory okHttpFactory = new OkHttpDataSource.Factory(streamOkHttpClient)
                 .setUserAgent(STREAM_USER_AGENT);
         final DefaultHttpDataSource.Factory legacyHttpFactory = new DefaultHttpDataSource.Factory()
                 .setUserAgent(STREAM_USER_AGENT)
@@ -665,6 +695,42 @@ public class RadioPlaybackService extends Service {
                 }
 
                 if (currentIsYouTube) {
+                    if (sameChannelRetryCount < 1 && !currentYoutubeVideoId.isEmpty()) {
+                        sameChannelRetryCount++;
+                        final long retryToken = activeLoadToken;
+                        final String videoId = currentYoutubeVideoId;
+                        final OkHttpClient client = ensureOkHttpClient();
+                        currentIsBuffering = true;
+                        sIsBuffering = true;
+                        syncForegroundAndWidgets();
+                        ytExecutor.execute(() -> {
+                            YouTubeStreamResolver.ResolvedAudio reResolved =
+                                    YouTubeStreamResolver.resolveAudioStream(client, videoId);
+                            mainHandler.post(() -> {
+                                if (retryToken != activeLoadToken || !currentIsPlaying) {
+                                    return;
+                                }
+                                if (reResolved != null && reResolved.streamUrl != null && !reResolved.streamUrl.isEmpty()) {
+                                    currentStreamUrl = reResolved.streamUrl;
+                                    dynamicStreamUserAgent = (reResolved.userAgent != null && !reResolved.userAgent.isEmpty())
+                                            ? reResolved.userAgent
+                                            : STREAM_USER_AGENT;
+                                    startExoMediaItem(reResolved.streamUrl);
+                                } else {
+                                    nativePlayerMode = false;
+                                    isSwitchingStation = false;
+                                    if (exoPlayer != null) {
+                                        exoPlayer.setPlayWhenReady(false);
+                                        exoPlayer.stop();
+                                    }
+                                    requestRadioAudioFocus();
+                                    syncForegroundAndWidgets();
+                                    emitNativeState(null, true);
+                                }
+                            });
+                        });
+                        return;
+                    }
                     nativePlayerMode = false;
                     isSwitchingStation = false;
                     sameChannelRetryCount = 0;
@@ -976,6 +1042,7 @@ public class RadioPlaybackService extends Service {
         pausedByTransientFocus = false;
         sameChannelRetryCount = 0;
         currentInPlaylist = false;
+        dynamicStreamUserAgent = STREAM_USER_AGENT;
 
         currentStationId = entry.id;
         currentStationName = entry.name;
@@ -1033,9 +1100,10 @@ public class RadioPlaybackService extends Service {
         currentLiveIcyTitle = "";
         currentStreamUrl = entry.streamUrl != null ? entry.streamUrl : "";
         currentFallbackUrl = "";
-        currentIsTvAudio = false;
+        currentIsTvAudio = entry.isTvAudio;
         currentIsYouTube = true;
         currentYoutubeVideoId = entry.youtubeVideoId != null ? entry.youtubeVideoId : "";
+        dynamicStreamUserAgent = STREAM_USER_AGENT;
 
         sCurrentStationId = currentStationId;
         sLiveTitle = "";
@@ -1062,6 +1130,9 @@ public class RadioPlaybackService extends Service {
                 }
                 if (resolved != null && resolved.streamUrl != null && !resolved.streamUrl.isEmpty()) {
                     currentStreamUrl = resolved.streamUrl;
+                    dynamicStreamUserAgent = (resolved.userAgent != null && !resolved.userAgent.isEmpty())
+                            ? resolved.userAgent
+                            : STREAM_USER_AGENT;
                     if (resolved.title != null && !resolved.title.isEmpty()) {
                         currentLiveIcyTitle = resolved.title;
                         sLiveTitle = resolved.title;

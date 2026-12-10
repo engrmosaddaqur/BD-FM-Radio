@@ -87,10 +87,10 @@ export function YouTubePlaylistDeck({
         <button
           type="button"
           onClick={() => setShowCreateForm((prev) => !prev)}
-          className="min-h-[36px] px-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 shrink-0 transition-colors"
+          className="min-h-[38px] px-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 shrink-0 transition-colors"
         >
           <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>New</span>
+          <span>New Playlist</span>
         </button>
       </div>
 

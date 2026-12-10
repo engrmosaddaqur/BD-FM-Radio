@@ -84,7 +84,7 @@ export function StationRow({
           </button>
         )}
 
-        {onDelete && station.isCustomYouTube && (
+        {onDelete && (station.isCustomYouTube || station.isCustomTv) && (
           <button
             type="button"
             onClick={() => onDelete(station.id)}
