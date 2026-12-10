@@ -1162,14 +1162,12 @@ export default function App() {
             onClick={() => setActiveTab('home')}
             className="flex items-center gap-2.5 shrink-0 min-h-[44px] focus-visible:outline-2 focus-visible:outline-emerald-500 rounded-lg"
           >
-            {/* Emerald equalizer glyph */}
-            <span className="flex items-center gap-0.5 h-5" aria-hidden="true">
-              <span className="w-0.5 h-2 rounded-full bg-emerald-500" />
-              <span className="w-0.5 h-4 rounded-full bg-emerald-500" />
-              <span className="w-0.5 h-5 rounded-full bg-emerald-400" />
-              <span className="w-0.5 h-3.5 rounded-full bg-emerald-500" />
-              <span className="w-0.5 h-2 rounded-full bg-emerald-500" />
-            </span>
+            <img
+              src="/app-icon.png"
+              alt=""
+              aria-hidden="true"
+              className="w-9 h-9 rounded-xl object-cover shrink-0 shadow-xs"
+            />
 
             <span className="w-px h-5 bg-slate-300 dark:bg-white/20" aria-hidden="true" />
 
