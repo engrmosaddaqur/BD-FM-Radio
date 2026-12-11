@@ -84,6 +84,8 @@ interface BackgroundAudioPluginInterface {
     fallbackStreamUrl?: string;
     isTvAudio?: boolean;
     isYouTube?: boolean;
+    youtubeVideoId?: string;
+    inPlaylist?: boolean;
     isPlaying: boolean;
     isBuffering?: boolean;
   }): Promise<void>;
@@ -135,6 +137,15 @@ function isKnownNoCorsAudioHost(url: string): boolean {
     lower.includes('zeno.fm') ||
     lower.includes('radioking.com') ||
     lower.includes('app.ncare.live')
+  );
+}
+
+function requiresHeaderProxyHost(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('emonsa4.workers.dev') ||
+    lower.includes('jagobd.com.bd') ||
+    lower.includes('jagobd')
   );
 }
 
@@ -201,6 +212,9 @@ class FMAudioEngine {
   private ytDriver: YouTubeAudioDriver;
   private keepaliveAudioEl: HTMLAudioElement | null = null;
   private keepaliveBlobUrl: string | null = null;
+  private keepaliveOsc: OscillatorNode | null = null;
+  private keepaliveGain: GainNode | null = null;
+  private screenWakeLock: { release: () => Promise<void> } | null = null;
   private userPausedIntent = false;
   private ytAutoResumeCount = 0;
   private ytAutoResumeTimerId: number | null = null;
@@ -243,43 +257,32 @@ class FMAudioEngine {
             this.startSilentKeepalive();
           }
           if (this.currentStation && !this.isCapacitorNative() && 'mediaSession' in navigator) {
+            this.updateMediaSession(this.currentStation, this.liveTitleState);
             navigator.mediaSession.playbackState = 'playing';
           }
           this.syncNativeBackgroundService(true, false);
           this.emit(null);
         } else if (state === 'paused') {
           if (!this.userPausedIntent && this.isPlayingState && this.isYouTubeActive) {
-            const isHidden =
-              typeof document !== 'undefined' && document.visibilityState === 'hidden';
-            if (isHidden && this.ytAutoResumeCount < (this.isCapacitorNative() ? 24 : 20)) {
+            this.startSilentKeepalive();
+            if (!this.isCapacitorNative() && 'mediaSession' in navigator) {
+              navigator.mediaSession.playbackState = 'playing';
+            }
+            if (this.ytAutoResumeCount < 45) {
               this.ytAutoResumeCount += 1;
-              this.startSilentKeepalive();
               this.clearYtAutoResumeTimer();
-              const delayMs = this.isCapacitorNative()
-                ? 150
-                : Math.min(1200, 120 + this.ytAutoResumeCount * 80);
+              const delayMs = this.ytAutoResumeCount <= 3 ? 60 : Math.min(800, 100 + this.ytAutoResumeCount * 40);
               this.ytAutoResumeTimerId = window.setTimeout(() => {
                 this.ytAutoResumeTimerId = null;
                 if (this.isPlayingState && this.isYouTubeActive && !this.userPausedIntent) {
                   this.ytDriver.resume();
                 }
               }, delayMs);
-              return;
             }
-            if (isHidden) {
-              // Keep state alive so returning foreground or tapping lockscreen Play immediately resumes
-              this.startSilentKeepalive();
-              this.emit(null);
-              return;
-            }
+            this.emit(null);
+            return;
           }
-          if (this.isPlayingState && !this.isBufferingState && !this.userPausedIntent) {
-            // Unexpected foreground pause right after load: try once more before settling
-            if (this.ytAutoResumeCount < 2) {
-              this.ytAutoResumeCount += 1;
-              this.ytDriver.resume();
-              return;
-            }
+          if (this.userPausedIntent) {
             this.isPlayingState = false;
             this.isBufferingState = false;
             this.activeMode = 'idle';
@@ -337,6 +340,31 @@ class FMAudioEngine {
       }, 250);
     }
 
+    const handleYouTubeBackgroundTick = (isForegroundReturn: boolean) => {
+      if (!this.isPlayingState || this.isStaticOnlyState || this.nativeExoActive) return;
+      if (!this.isYouTubeActive || this.userPausedIntent) return;
+      this.startSilentKeepalive();
+      if (isForegroundReturn) {
+        this.ytAutoResumeCount = 0;
+        void this.acquireScreenWakeLock();
+      }
+      this.ytDriver.resume();
+      this.clearYtAutoResumeTimer();
+      this.ytAutoResumeTimerId = window.setTimeout(() => {
+        this.ytAutoResumeTimerId = null;
+        if (this.isPlayingState && this.isYouTubeActive && !this.userPausedIntent) {
+          this.ytDriver.resume();
+        }
+      }, isForegroundReturn ? 120 : 180);
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', () => handleYouTubeBackgroundTick(false));
+      window.addEventListener('pagehide', () => handleYouTubeBackgroundTick(false));
+      window.addEventListener('focus', () => handleYouTubeBackgroundTick(true));
+      window.addEventListener('pageshow', () => handleYouTubeBackgroundTick(true));
+    }
+
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') {
@@ -349,20 +377,7 @@ class FMAudioEngine {
           return;
         }
         if (this.isYouTubeActive) {
-          if (document.visibilityState === 'hidden' && !this.userPausedIntent) {
-            this.startSilentKeepalive();
-            this.ytDriver.resume();
-            this.clearYtAutoResumeTimer();
-            this.ytAutoResumeTimerId = window.setTimeout(() => {
-              this.ytAutoResumeTimerId = null;
-              if (this.isPlayingState && this.isYouTubeActive && !this.userPausedIntent) {
-                this.ytDriver.resume();
-              }
-            }, 220);
-          } else if (document.visibilityState === 'visible' && !this.userPausedIntent) {
-            this.ytAutoResumeCount = 0;
-            this.ytDriver.resume();
-          }
+          handleYouTubeBackgroundTick(document.visibilityState === 'visible');
           return;
         }
         if (this.ctx && this.ctx.state !== 'running') {
@@ -427,8 +442,9 @@ class FMAudioEngine {
     if (this.keepaliveBlobUrl) return this.keepaliveBlobUrl;
     if (typeof Blob === 'undefined' || typeof URL === 'undefined') return null;
     try {
+      // 10-second loop (>= 5s required by Chromium MediaSession/AudioFocus) with sub-audible non-zero RMS PCM
       const sampleRate = 8000;
-      const numSamples = 4000;
+      const numSamples = 80000;
       const dataSize = numSamples * 2;
       const buffer = new ArrayBuffer(44 + dataSize);
       const view = new DataView(buffer);
@@ -450,6 +466,10 @@ class FMAudioEngine {
       view.setUint16(34, 16, true);
       writeStr(36, 'data');
       view.setUint32(40, dataSize, true);
+      for (let i = 0; i < numSamples; i++) {
+        const sample = Math.round(Math.sin((2 * Math.PI * 30 * i) / sampleRate) * 6);
+        view.setInt16(44 + i * 2, sample, true);
+      }
       const blob = new Blob([buffer], { type: 'audio/wav' });
       this.keepaliveBlobUrl = URL.createObjectURL(blob);
       return this.keepaliveBlobUrl;
@@ -458,25 +478,102 @@ class FMAudioEngine {
     }
   }
 
+  private async acquireScreenWakeLock() {
+    if (
+      this.isCapacitorNative() ||
+      this.screenWakeLock ||
+      typeof navigator === 'undefined' ||
+      typeof document === 'undefined' ||
+      document.visibilityState !== 'visible'
+    ) {
+      return;
+    }
+    const nav = navigator as unknown as {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    };
+    if (!nav.wakeLock) return;
+    try {
+      this.screenWakeLock = await nav.wakeLock.request('screen');
+    } catch {
+      this.screenWakeLock = null;
+    }
+  }
+
+  private releaseScreenWakeLock() {
+    if (!this.screenWakeLock) return;
+    const lock = this.screenWakeLock;
+    this.screenWakeLock = null;
+    void lock.release().catch(() => {});
+  }
+
+  private startWebAudioKeepalive() {
+    if (this.nativeExoActive || this.isCapacitorNative() || typeof window === 'undefined') return;
+    try {
+      const ctx = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      if (!this.keepaliveOsc) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = 24;
+        gain.gain.value = 0.00018;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        this.keepaliveOsc = osc;
+        this.keepaliveGain = gain;
+      }
+    } catch {
+      // Ignore WebAudio restriction errors
+    }
+  }
+
+  private stopWebAudioKeepalive() {
+    if (this.keepaliveOsc) {
+      try {
+        this.keepaliveOsc.stop();
+        this.keepaliveOsc.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.keepaliveOsc = null;
+    }
+    if (this.keepaliveGain) {
+      try {
+        this.keepaliveGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.keepaliveGain = null;
+    }
+  }
+
   private startSilentKeepalive() {
     if (this.nativeExoActive || typeof Audio === 'undefined') return;
     const url = this.ensureSilentKeepaliveUrl();
-    if (!url) return;
-    if (!this.keepaliveAudioEl) {
-      const el = new Audio(url);
-      el.loop = true;
-      el.volume = 0.005;
-      el.setAttribute('playsinline', '');
-      this.keepaliveAudioEl = el;
+    if (url) {
+      if (!this.keepaliveAudioEl) {
+        const el = new Audio(url);
+        el.loop = true;
+        el.volume = 0.02;
+        el.setAttribute('playsinline', '');
+        this.keepaliveAudioEl = el;
+      }
+      this.keepaliveAudioEl.volume = 0.02;
+      if (this.keepaliveAudioEl.paused) {
+        void this.keepaliveAudioEl.play().catch(() => {});
+      }
     }
-    this.keepaliveAudioEl.volume = 0.005;
-    if (this.keepaliveAudioEl.paused) {
-      void this.keepaliveAudioEl.play().catch(() => {});
-    }
+    this.startWebAudioKeepalive();
+    void this.acquireScreenWakeLock();
   }
 
   private stopSilentKeepalive() {
     this.clearYtAutoResumeTimer();
+    this.stopWebAudioKeepalive();
+    this.releaseScreenWakeLock();
     if (this.keepaliveAudioEl && !this.keepaliveAudioEl.paused) {
       try {
         this.keepaliveAudioEl.pause();
@@ -722,6 +819,8 @@ class FMAudioEngine {
         fallbackStreamUrl: station.fallbackStreamUrl ?? '',
         isTvAudio: Boolean(station.isTvAudio),
         isYouTube: Boolean(station.isYouTube),
+        youtubeVideoId: station.youtubeVideoId ?? '',
+        inPlaylist: Boolean(station.playlistTrackLabel),
         isPlaying,
         isBuffering: isPlaying && isBuffering,
       })
@@ -760,7 +859,7 @@ class FMAudioEngine {
       isPlaying: this.isPlayingState,
       isBuffering: this.isBufferingState,
       isStaticOnly: this.isStaticOnlyState,
-      isWebYouTubeActive: this.isYouTubeActive && !this.nativeExoActive,
+      isWebYouTubeActive: this.isPlayingState && this.isYouTubeActive && !this.nativeExoActive,
       activeMode: this.activeMode,
       liveTitle: this.liveTitleState,
       errorMessage,
@@ -1154,7 +1253,14 @@ class FMAudioEngine {
 
       if (useProxy) {
         const proxyStrategyKind = canUseWebAudio ? 'proxy-webaudio' : 'direct-opaque';
-        if (hls && hlsSupported && !isPlainHttpOnHttps && !isKnownNoCorsAudioHost(url)) {
+        const needsHeaderProxy = requiresHeaderProxyHost(url);
+        if (
+          hls &&
+          hlsSupported &&
+          !isPlainHttpOnHttps &&
+          !isKnownNoCorsAudioHost(url) &&
+          !needsHeaderProxy
+        ) {
           if (canUseWebAudio) {
             strategies.push({ kind: 'hls-webaudio', url });
           }
@@ -1219,7 +1325,8 @@ class FMAudioEngine {
 
     this.onActiveAttemptFail = failOnce;
 
-    const timeoutMs = strategy.kind === 'proxy-webaudio' ? 16000 : 8500;
+    const isYtProxy = strategy.url.includes('/api/yt-audio');
+    const timeoutMs = isYtProxy ? 5500 : strategy.kind === 'proxy-webaudio' ? 16000 : 8500;
     this.attemptTimerId = window.setTimeout(() => {
       failOnce();
     }, timeoutMs);
@@ -1594,10 +1701,12 @@ class FMAudioEngine {
     this.stopStaticBed();
     this.stopStudioSynth();
     this.stopAudioElements();
-    this.stopSilentKeepalive();
     if (!station.isYouTube) {
+      this.stopSilentKeepalive();
       this.isYouTubeActive = false;
       this.ytDriver.stop();
+    } else {
+      this.clearYtAutoResumeTimer();
     }
 
     this.isPlayingState = true;
@@ -1617,6 +1726,10 @@ class FMAudioEngine {
 
     // YouTube Radio mode: audio-only FM experience (Android tries native ExoPlayer stream first, web uses IFrame audio)
     if (station.isYouTube) {
+      if (!this.isCapacitorNative()) {
+        // Start keepalive synchronously inside tap gesture so mobile Chrome holds AudioFocus + MediaSession immediately
+        this.startSilentKeepalive();
+      }
       const nativePlugin = this.getNativeBackgroundAudio();
       if (
         this.isCapacitorNative() &&
@@ -1776,6 +1889,32 @@ class FMAudioEngine {
     tryNext();
   }
 
+  async resumeOrPlay(station: Station) {
+    if (
+      station.isYouTube &&
+      this.currentStation?.id === station.id &&
+      this.isYouTubeActive &&
+      !this.nativeExoActive &&
+      this.ytDriver.canResume()
+    ) {
+      this.userPausedIntent = false;
+      this.ytAutoResumeCount = 0;
+      this.isPlayingState = true;
+      this.isBufferingState = false;
+      this.activeMode = 'live-stream';
+      this.startSilentKeepalive();
+      this.ytDriver.resume();
+      if (!this.isCapacitorNative() && 'mediaSession' in navigator) {
+        this.updateMediaSession(station, this.liveTitleState);
+        navigator.mediaSession.playbackState = 'playing';
+      }
+      this.syncNativeBackgroundService(true, false);
+      this.emit(null);
+      return;
+    }
+    await this.playStation(station);
+  }
+
   pause(stopService = false) {
     this.playSessionId++;
     this.userPausedIntent = true;
@@ -1793,8 +1932,8 @@ class FMAudioEngine {
     this.stopStudioSynth();
     this.stopSilentKeepalive();
     if (this.isYouTubeActive) {
-      this.isYouTubeActive = false;
       if (stopService) {
+        this.isYouTubeActive = false;
         this.ytDriver.stop();
       } else {
         this.ytDriver.pause();
@@ -2105,11 +2244,17 @@ class FMAudioEngine {
     navigator.mediaSession.setActionHandler('nexttrack', handlers.onNext);
   }
 
-  private updateMediaSession(station: Station) {
+  private updateMediaSession(station: Station, dynamicTitle?: string | null) {
     if (this.isCapacitorNative() || !('mediaSession' in navigator)) return;
+    const activeTitle =
+      dynamicTitle && dynamicTitle.trim()
+        ? dynamicTitle.trim()
+        : `${station.name} (${station.frequency} MHz)`;
+    const activeArtist =
+      dynamicTitle && dynamicTitle.trim() ? station.name : station.currentShow;
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: `${station.name} (${station.frequency} MHz)`,
-      artist: station.currentShow,
+      title: activeTitle,
+      artist: activeArtist,
       album: `${station.city} · BD FM Radio`,
       artwork: [
         {

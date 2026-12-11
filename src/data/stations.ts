@@ -416,7 +416,8 @@ export const STATIONS: Station[] = [
     host: 'Dhaka Islamic Desk',
     bitrate: '128 kbps MP3',
     artworkUrl: '/src/assets/images/station_sylhet_folk_1796491163124.jpg',
-    streamUrl: 'http://66.45.232.131:9994/',
+    streamUrl: 'http://66.45.232.131:9994/;',
+    fallbackStreamUrl: 'https://stream.zeno.fm/0r0xa792kwzuv',
     synthProfile: 'talk-warmth',
     description:
       'Continuous Holy Quran recitation with Bengali translation and meaning.',
@@ -537,7 +538,6 @@ export const STATIONS: Station[] = [
     bitrate: '192 kbps Audio',
     artworkUrl: '/src/assets/images/hero_broadcast_booth_1796491162360.jpg',
     streamUrl: 'https://tvsen5.aynaott.com/JHPxHAWonztVucyc4GzF/index.m3u8',
-    fallbackStreamUrl: 'https://tvsen5.aynaott.com/xV4jEKf3D9zc/index.m3u8',
     synthProfile: 'talk-warmth',
     description:
       'Audio-only live stream from NTV Bangladesh — news bulletins, music shows, and discussions.',
@@ -837,12 +837,13 @@ export const STATIONS: Station[] = [
     host: 'Nagorik Television',
     bitrate: '192 kbps Audio',
     artworkUrl: '/src/assets/images/station_dhaka_night_1796491162525.jpg',
-    streamUrl: 'https://box.bbaria.net:8083/Nagorik_TV/video.m3u8',
-    fallbackStreamUrl: 'https://box.bbaria.net/Nagorik_TV/tracks-v1a1/mono.m3u8',
+    streamUrl: 'https://www.youtube.com/watch?v=piTYpZ5RKKc',
     synthProfile: 'talk-warmth',
     description:
       'Audio-only live talk shows, news updates, and entertainment from Nagorik TV Bangladesh.',
     isTvAudio: true,
+    isYouTube: true,
+    youtubeVideoId: 'piTYpZ5RKKc',
   },
 
   // ==================== YOUTUBE RADIO CHANNELS (AUDIO-ONLY FM MODE) ====================
@@ -859,11 +860,11 @@ export const STATIONS: Station[] = [
     host: 'Lofi Girl',
     bitrate: 'YouTube Audio',
     artworkUrl: '/src/assets/images/station_studio_vinyl_1796491163289.jpg',
-    streamUrl: 'https://www.youtube.com/watch?v=jfKfPfyJRdk',
+    streamUrl: 'https://www.youtube.com/watch?v=rFZHOHl-L8A',
     synthProfile: 'dhaka-lofi',
     description: '24/7 continuous lo-fi beats played as an audio-only FM radio channel.',
     isYouTube: true,
-    youtubeVideoId: 'jfKfPfyJRdk',
+    youtubeVideoId: 'rFZHOHl-L8A',
   },
   {
     id: 'yt-synthwave-891',

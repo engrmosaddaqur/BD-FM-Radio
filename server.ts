@@ -51,14 +51,52 @@ function isAllowedPublicStreamUrl(rawUrl: string): URL | null {
   }
 }
 
-function pipeHlsAudioOnly(targetUrl: string, req: express.Request, res: express.Response) {
-  const ffArgs = [
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    '-user_agent',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
-  ];
+function extractJsonAfterMarkers(html: string, markers: string[]): string | null {
+  for (const marker of markers) {
+    const idx = html.indexOf(marker);
+    if (idx === -1) continue;
+    const start = html.indexOf('{', idx + marker.length);
+    if (start === -1) continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < html.length; i++) {
+      const ch = html[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          return html.slice(start, i + 1);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function pipeHlsAudioOnly(
+  targetUrl: string,
+  req: express.Request,
+  res: express.Response,
+  customUserAgent?: string
+) {
+  const ua =
+    customUserAgent ||
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36';
+  const ffArgs = ['-hide_banner', '-loglevel', 'error', '-user_agent', ua];
 
   try {
     const parsedHost = new URL(targetUrl).hostname.toLowerCase();
@@ -225,6 +263,11 @@ async function startServer() {
       }
 
       const contentType = upstream.headers.get('content-type') || 'audio/mpeg';
+      if (contentType.toLowerCase().includes('text/html')) {
+        controller.abort();
+        res.status(502).json({ error: 'Upstream returned web page instead of audio stream' });
+        return;
+      }
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Access-Control-Allow-Origin', '*');
@@ -342,10 +385,11 @@ async function startServer() {
               city?: string;
               streamUrl?: string;
               isTvAudio?: boolean;
+              isYouTube?: boolean;
             }>;
           };
           for (const st of parsedJson.stations ?? []) {
-            if (!st.isTvAudio || !st.streamUrl || seenUrls.has(st.streamUrl)) continue;
+            if (!st.isTvAudio || st.isYouTube || !st.streamUrl || seenUrls.has(st.streamUrl)) continue;
             seenUrls.add(st.streamUrl);
             merged.push({
               id: `tv-dir-local-${st.id}`,
@@ -439,12 +483,120 @@ async function startServer() {
     }
   });
 
-  // Cached capability check so web clients know immediately whether direct YouTube audio works on this host
+  app.get('/api/tv-suggest', async (req, res) => {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
+    try {
+      const directory = await loadTvDirectory();
+      if (!rawQuery) {
+        const defaults = directory
+          .filter((item) => item.isBanglaPriority)
+          .slice(0, 8)
+          .map(({ id, name, category, country, streamUrl, logoUrl }) => ({
+            id,
+            name,
+            category,
+            country,
+            streamUrl,
+            logoUrl,
+          }));
+        res.json({ suggestions: defaults });
+        return;
+      }
+
+      const tokens = rawQuery.toLowerCase().split(/\s+/).filter(Boolean);
+      const scored: Array<{ score: number; item: TvDirectoryItem }> = [];
+      for (const item of directory) {
+        const lowerName = item.name.toLowerCase();
+        if (!tokens.every((t) => item.searchText.includes(t))) continue;
+        let score = 0;
+        if (lowerName === rawQuery.toLowerCase()) score += 100;
+        if (lowerName.startsWith(tokens[0])) score += 45;
+        if (lowerName.includes(tokens[0])) score += 20;
+        if (item.isBanglaPriority) score += 25;
+        if (item.streamUrl.startsWith('https://')) score += 10;
+        scored.push({ score, item });
+      }
+      scored.sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name));
+      const suggestions = scored.slice(0, 8).map(({ item }) => ({
+        id: item.id,
+        name: item.name,
+        category: item.category,
+        country: item.country,
+        streamUrl: item.streamUrl,
+        logoUrl: item.logoUrl,
+      }));
+      res.json({ suggestions });
+    } catch {
+      res.json({ suggestions: [] });
+    }
+  });
+
+  const ytSuggestCache = new Map<string, { fetchedAt: number; suggestions: string[] }>();
+
+  app.get('/api/yt-suggest', async (req, res) => {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
+    if (!rawQuery) {
+      res.json({
+        suggestions: [
+          'Bangla Folk Songs',
+          'Coke Studio Bangla',
+          'Lofi Hip Hop Radio',
+          'Bangla Classic Songs',
+          'Atif Aslam Hits',
+          'Quran Tilawat Calm',
+        ],
+      });
+      return;
+    }
+
+    const cacheKey = rawQuery.toLowerCase();
+    const cached = ytSuggestCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 5 * 60 * 1000) {
+      res.json({ suggestions: cached.suggestions });
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1800);
+    try {
+      const url = `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=${encodeURIComponent(rawQuery)}`;
+      const resp = await fetch(url, {
+        signal: ctrl.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        },
+      });
+      clearTimeout(timer);
+      if (!resp.ok) {
+        res.json({ suggestions: [] });
+        return;
+      }
+      const data = (await resp.json()) as unknown[];
+      const list = Array.isArray(data?.[1])
+        ? (data[1] as unknown[])
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .slice(0, 8)
+        : [];
+      ytSuggestCache.set(cacheKey, { fetchedAt: Date.now(), suggestions: list });
+      if (ytSuggestCache.size > 200) {
+        const firstKey = ytSuggestCache.keys().next().value;
+        if (firstKey) ytSuggestCache.delete(firstKey);
+      }
+      res.json({ suggestions: list });
+    } catch {
+      clearTimeout(timer);
+      res.json({ suggestions: [] });
+    }
+  });
+
+  // Cached capability check so web clients know whether direct YouTube audio works on this host
   let ytCapabilityCache: { checkedAt: number; supported: boolean } | null = null;
   let ytCapabilityProbe: Promise<boolean> | null = null;
+  const ytAudioFailCache = new Map<string, number>();
 
   const probeYtCapability = async (): Promise<boolean> => {
-    if (ytCapabilityCache && Date.now() - ytCapabilityCache.checkedAt < 30 * 60 * 1000) {
+    if (ytCapabilityCache && Date.now() - ytCapabilityCache.checkedAt < 10 * 60 * 1000) {
       return ytCapabilityCache.supported;
     }
     if (ytCapabilityProbe) return ytCapabilityProbe;
@@ -463,7 +615,7 @@ async function startServer() {
             'X-YouTube-Client-Version': '1.62.27',
           },
           body: JSON.stringify({
-            videoId: 'jfKfPfyJRdk',
+            videoId: '88TBJ4hLqdI',
             context: {
               client: {
                 clientName: 'ANDROID_VR',
@@ -510,20 +662,18 @@ async function startServer() {
     res.json({ supported });
   });
 
-  // Fast-fail native audio extractor for YouTube when running on non-blocked/residential hosts
+  // Fast-fail native audio extractor for YouTube when running on non-blocked/compatible videos
   app.get('/api/yt-audio', async (req, res) => {
     const rawId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    const probeOnly = req.query.probe === '1';
     if (!/^[a-zA-Z0-9_-]{11}$/.test(rawId)) {
       res.status(400).json({ error: 'Invalid YouTube video ID' });
       return;
     }
 
-    if (
-      ytCapabilityCache &&
-      !ytCapabilityCache.supported &&
-      Date.now() - ytCapabilityCache.checkedAt < 30 * 60 * 1000
-    ) {
-      res.status(503).json({ error: 'Direct YouTube audio unavailable on server IP' });
+    const lastFailAt = ytAudioFailCache.get(rawId);
+    if (lastFailAt && Date.now() - lastFailAt < 3 * 60 * 1000) {
+      res.status(503).json({ error: 'Direct YouTube audio unavailable for this video' });
       return;
     }
 
@@ -531,7 +681,7 @@ async function startServer() {
       let visitorData = '';
       try {
         const embedCtrl = new AbortController();
-        const embedTimer = setTimeout(() => embedCtrl.abort(), 2000);
+        const embedTimer = setTimeout(() => embedCtrl.abort(), 1600);
         const embedResp = await fetch(`https://www.youtube.com/embed/${rawId}`, {
           signal: embedCtrl.signal,
           headers: {
@@ -565,7 +715,9 @@ async function startServer() {
         },
       ];
 
-      const tryClient = async (c: (typeof clients)[number]): Promise<string | null> => {
+      const tryClient = async (
+        c: (typeof clients)[number]
+      ): Promise<{ url: string; userAgent: string } | null> => {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 2000);
         try {
@@ -581,6 +733,8 @@ async function startServer() {
             },
             body: JSON.stringify({
               videoId: rawId,
+              contentCheckOk: true,
+              racyCheckOk: true,
               context: {
                 client: {
                   clientName: c.clientName,
@@ -615,7 +769,7 @@ async function startServer() {
             payload.streamingData?.formats?.find((f) => typeof f.url === 'string')?.url ||
             '';
           if (candidate && isAllowedPublicStreamUrl(candidate)) {
-            return candidate;
+            return { url: candidate, userAgent: c.userAgent };
           }
           return null;
         } catch {
@@ -625,14 +779,22 @@ async function startServer() {
       };
 
       const clientResults = await Promise.all(clients.map((c) => tryClient(c)));
-      const resolvedAudioUrl = clientResults.find((u): u is string => Boolean(u)) || '';
+      const resolved = clientResults.find((item): item is { url: string; userAgent: string } =>
+        Boolean(item?.url)
+      );
 
-      if (!resolvedAudioUrl) {
+      if (!resolved) {
+        ytAudioFailCache.set(rawId, Date.now());
         res.status(503).json({ error: 'Direct YouTube audio unavailable on server IP' });
         return;
       }
 
-      pipeHlsAudioOnly(resolvedAudioUrl, req, res);
+      if (probeOnly) {
+        res.json({ ok: true });
+        return;
+      }
+
+      pipeHlsAudioOnly(resolved.url, req, res, resolved.userAgent);
     } catch {
       if (!res.headersSent) {
         res.status(503).json({ error: 'Direct YouTube audio unavailable' });
@@ -706,9 +868,13 @@ async function startServer() {
         clearTimeout(timeout);
         if (watchResp.ok) {
           const html = await watchResp.text();
-          const playerMatch = html.match(/var ytInitialPlayerResponse = (\{.*?\});<\/script>/);
-          if (playerMatch?.[1]) {
-            const playerData = JSON.parse(playerMatch[1]) as {
+          const playerJson = extractJsonAfterMarkers(html, [
+            'var ytInitialPlayerResponse = ',
+            'window["ytInitialPlayerResponse"] = ',
+            "window['ytInitialPlayerResponse'] = ",
+          ]);
+          if (playerJson) {
+            const playerData = JSON.parse(playerJson) as {
               videoDetails?: { title?: string; author?: string };
             };
             if (!title && playerData.videoDetails?.title?.trim()) {
@@ -742,6 +908,141 @@ async function startServer() {
   });
 
   // Search public YouTube videos/live radio feeds for tuning
+  type YtSearchPayload = {
+    contents?: {
+      twoColumnSearchResultsRenderer?: {
+        primaryContents?: {
+          sectionListRenderer?: {
+            contents?: Array<{
+              itemSectionRenderer?: {
+                contents?: Array<{
+                  videoRenderer?: {
+                    videoId?: string;
+                    title?: { runs?: Array<{ text?: string }>; simpleText?: string };
+                    ownerText?: { runs?: Array<{ text?: string }> };
+                    longBylineText?: { runs?: Array<{ text?: string }> };
+                    lengthText?: { simpleText?: string };
+                    badges?: Array<{ metadataBadgeRenderer?: { label?: string } }>;
+                  };
+                  lockupViewModel?: {
+                    contentId?: string;
+                    contentType?: string;
+                    contentImage?: {
+                      thumbnailViewModel?: {
+                        overlays?: Array<{
+                          thumbnailBottomOverlayViewModel?: {
+                            badges?: Array<{
+                              thumbnailBadgeViewModel?: { text?: string; badgeStyle?: string };
+                            }>;
+                          };
+                        }>;
+                      };
+                    };
+                    metadata?: {
+                      lockupMetadataViewModel?: {
+                        title?: { content?: string };
+                        metadata?: {
+                          contentMetadataViewModel?: {
+                            metadataRows?: Array<{
+                              metadataParts?: Array<{
+                                text?: { content?: string };
+                              }>;
+                            }>;
+                          };
+                        };
+                      };
+                    };
+                  };
+                }>;
+              };
+            }>;
+          };
+        };
+      };
+    };
+  };
+
+  function extractYtSearchResults(data: YtSearchPayload | null | undefined) {
+    const sections =
+      data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer
+        ?.contents ?? [];
+    const results: Array<{
+      videoId: string;
+      title: string;
+      channel: string;
+      durationLabel: string;
+      isLive: boolean;
+      thumbnailUrl: string;
+    }> = [];
+    const seenIds = new Set<string>();
+
+    for (const sec of sections) {
+      const items = sec.itemSectionRenderer?.contents ?? [];
+      for (const item of items) {
+        if (item.videoRenderer?.videoId) {
+          const v = item.videoRenderer;
+          const videoId = v.videoId;
+          if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId) || seenIds.has(videoId)) continue;
+          const title =
+            v.title?.runs?.map((r) => r.text ?? '').join('').trim() ||
+            v.title?.simpleText?.trim() ||
+            '';
+          if (!title) continue;
+          seenIds.add(videoId);
+          const channel =
+            v.ownerText?.runs?.[0]?.text?.trim() ||
+            v.longBylineText?.runs?.[0]?.text?.trim() ||
+            'YouTube';
+          const isLive = Boolean(
+            v.badges?.some((b) => /LIVE/i.test(b.metadataBadgeRenderer?.label ?? ''))
+          );
+          const durationLabel = isLive ? 'LIVE' : v.lengthText?.simpleText?.trim() || '';
+          results.push({
+            videoId,
+            title,
+            channel,
+            durationLabel,
+            isLive,
+            thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          });
+        } else if (item.lockupViewModel?.contentId) {
+          const vm = item.lockupViewModel;
+          const videoId = vm.contentId;
+          if (
+            !videoId ||
+            !/^[a-zA-Z0-9_-]{11}$/.test(videoId) ||
+            vm.contentType === 'LOCKUP_CONTENT_TYPE_PLAYLIST' ||
+            seenIds.has(videoId)
+          ) {
+            continue;
+          }
+          const title = vm.metadata?.lockupMetadataViewModel?.title?.content?.trim() || '';
+          if (!title) continue;
+          seenIds.add(videoId);
+          const channel =
+            vm.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel
+              ?.metadataRows?.[0]?.metadataParts?.[0]?.text?.content?.trim() || 'YouTube';
+          const badgeText =
+            vm.contentImage?.thumbnailViewModel?.overlays?.[0]?.thumbnailBottomOverlayViewModel
+              ?.badges?.[0]?.thumbnailBadgeViewModel?.text?.trim() || '';
+          const isLive = /\bLIVE\b/i.test(badgeText);
+          results.push({
+            videoId,
+            title,
+            channel,
+            durationLabel: isLive ? 'LIVE' : badgeText,
+            isLive,
+            thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          });
+        }
+        if (results.length >= 12) break;
+      }
+      if (results.length >= 12) break;
+    }
+
+    return results;
+  }
+
   app.get('/api/yt-search', async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
     if (!query) {
@@ -749,96 +1050,80 @@ async function startServer() {
       return;
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9000);
     try {
-      const resp = await fetch(
-        `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
-        {
-          signal: controller.signal,
+      let results: ReturnType<typeof extractYtSearchResults> = [];
+
+      // 1. Primary: Innertube WEB search endpoint (immune to HTML A/B script rewrites)
+      const apiCtrl = new AbortController();
+      const apiTimer = setTimeout(() => apiCtrl.abort(), 7000);
+      try {
+        const apiResp = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+          method: 'POST',
+          signal: apiCtrl.signal,
           headers: {
+            'Content-Type': 'application/json',
             'User-Agent':
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+            'X-YouTube-Client-Name': '1',
+            'X-YouTube-Client-Version': '2.20250312.01.00',
             'Accept-Language': 'en-US,en;q=0.9',
           },
+          body: JSON.stringify({
+            query,
+            context: {
+              client: {
+                clientName: 'WEB',
+                clientVersion: '2.20250312.01.00',
+                hl: 'en',
+                gl: 'US',
+              },
+            },
+          }),
+        });
+        clearTimeout(apiTimer);
+        if (apiResp.ok) {
+          const payload = (await apiResp.json()) as YtSearchPayload;
+          results = extractYtSearchResults(payload);
         }
-      );
-      clearTimeout(timeout);
-      if (!resp.ok) {
-        res.status(502).json({ results: [] });
-        return;
-      }
-      const html = await resp.text();
-      const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/);
-      if (!match?.[1]) {
-        res.json({ results: [] });
-        return;
+      } catch {
+        clearTimeout(apiTimer);
       }
 
-      const data = JSON.parse(match[1]) as {
-        contents?: {
-          twoColumnSearchResultsRenderer?: {
-            primaryContents?: {
-              sectionListRenderer?: {
-                contents?: Array<{
-                  itemSectionRenderer?: {
-                    contents?: Array<{
-                      videoRenderer?: {
-                        videoId?: string;
-                        title?: { runs?: Array<{ text?: string }> };
-                        ownerText?: { runs?: Array<{ text?: string }> };
-                        lengthText?: { simpleText?: string };
-                        badges?: Array<{ metadataBadgeRenderer?: { label?: string } }>;
-                      };
-                    }>;
-                  };
-                }>;
-              };
-            };
-          };
-        };
-      };
-
-      const sections =
-        data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer
-          ?.contents ?? [];
-      const results: Array<{
-        videoId: string;
-        title: string;
-        channel: string;
-        durationLabel: string;
-        isLive: boolean;
-        thumbnailUrl: string;
-      }> = [];
-
-      for (const sec of sections) {
-        const items = sec.itemSectionRenderer?.contents ?? [];
-        for (const item of items) {
-          const v = item.videoRenderer;
-          if (!v?.videoId) continue;
-          const title = v.title?.runs?.map((r) => r.text ?? '').join('').trim();
-          if (!title) continue;
-          const channel = v.ownerText?.runs?.[0]?.text?.trim() || 'YouTube';
-          const isLive = Boolean(
-            v.badges?.some((b) => /LIVE/i.test(b.metadataBadgeRenderer?.label ?? ''))
+      // 2. Fallback: scrape search HTML via brace-balanced JSON extraction
+      if (results.length === 0) {
+        const htmlCtrl = new AbortController();
+        const htmlTimer = setTimeout(() => htmlCtrl.abort(), 7000);
+        try {
+          const resp = await fetch(
+            `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
+            {
+              signal: htmlCtrl.signal,
+              headers: {
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+                'Accept-Language': 'en-US,en;q=0.9',
+              },
+            }
           );
-          const durationLabel = isLive ? 'LIVE' : v.lengthText?.simpleText?.trim() || '';
-          results.push({
-            videoId: v.videoId,
-            title,
-            channel,
-            durationLabel,
-            isLive,
-            thumbnailUrl: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
-          });
-          if (results.length >= 12) break;
+          clearTimeout(htmlTimer);
+          if (resp.ok) {
+            const html = await resp.text();
+            const jsonText = extractJsonAfterMarkers(html, [
+              'var ytInitialData = ',
+              'window["ytInitialData"] = ',
+              "window['ytInitialData'] = ",
+            ]);
+            if (jsonText) {
+              results = extractYtSearchResults(JSON.parse(jsonText) as YtSearchPayload);
+            }
+          }
+        } catch {
+          clearTimeout(htmlTimer);
         }
-        if (results.length >= 12) break;
       }
 
       res.json({ results });
     } catch {
-      clearTimeout(timeout);
       res.status(502).json({ results: [] });
     }
   });
@@ -854,6 +1139,7 @@ async function startServer() {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
+      let jsonStr: string | null = null;
       const resp = await fetch(
         `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`,
         {
@@ -866,19 +1152,59 @@ async function startServer() {
         }
       );
       clearTimeout(timeout);
-      if (!resp.ok) {
-        res.status(502).json({ error: 'Playlist unavailable' });
-        return;
+      if (resp.ok) {
+        const html = await resp.text();
+        jsonStr = extractJsonAfterMarkers(html, [
+          'var ytInitialData = ',
+          'window["ytInitialData"] = ',
+          "window['ytInitialData'] = ",
+        ]);
       }
 
-      const html = await resp.text();
-      const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/);
-      if (!match?.[1]) {
+      if (!jsonStr) {
+        const browseCtrl = new AbortController();
+        const browseTimer = setTimeout(() => browseCtrl.abort(), 8000);
+        try {
+          const browseResp = await fetch(
+            'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false',
+            {
+              method: 'POST',
+              signal: browseCtrl.signal,
+              headers: {
+                'Content-Type': 'application/json',
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+                'X-YouTube-Client-Name': '1',
+                'X-YouTube-Client-Version': '2.20250312.01.00',
+              },
+              body: JSON.stringify({
+                browseId: listId.startsWith('VL') ? listId : `VL${listId}`,
+                context: {
+                  client: {
+                    clientName: 'WEB',
+                    clientVersion: '2.20250312.01.00',
+                    hl: 'en',
+                    gl: 'US',
+                  },
+                },
+              }),
+            }
+          );
+          clearTimeout(browseTimer);
+          if (browseResp.ok) {
+            jsonStr = await browseResp.text();
+          }
+        } catch {
+          clearTimeout(browseTimer);
+        }
+      }
+
+      if (!jsonStr) {
         res.status(404).json({ error: 'Playlist tracks unavailable' });
         return;
       }
 
-      const data = JSON.parse(match[1]) as {
+      const data = JSON.parse(jsonStr) as {
         metadata?: {
           playlistMetadataRenderer?: {
             title?: string;

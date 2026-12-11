@@ -243,6 +243,8 @@ public class BackgroundAudioPlugin extends Plugin {
         intent.putExtra(RadioPlaybackService.EXTRA_FALLBACK_URL, call.getString("fallbackStreamUrl", ""));
         intent.putExtra(RadioPlaybackService.EXTRA_IS_TV_AUDIO, Boolean.TRUE.equals(call.getBoolean("isTvAudio", false)));
         intent.putExtra(RadioPlaybackService.EXTRA_IS_YOUTUBE, Boolean.TRUE.equals(call.getBoolean("isYouTube", false)));
+        intent.putExtra(RadioPlaybackService.EXTRA_YOUTUBE_VIDEO_ID, call.getString("youtubeVideoId", ""));
+        intent.putExtra(RadioPlaybackService.EXTRA_IN_PLAYLIST, Boolean.TRUE.equals(call.getBoolean("inPlaylist", false)));
         intent.putExtra(RadioPlaybackService.EXTRA_IS_PLAYING, isPlaying);
         intent.putExtra(RadioPlaybackService.EXTRA_IS_BUFFERING, isBuffering);
 

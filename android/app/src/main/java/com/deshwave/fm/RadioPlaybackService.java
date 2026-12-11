@@ -41,6 +41,7 @@ import androidx.media3.common.Player;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
@@ -151,6 +152,12 @@ public class RadioPlaybackService extends Service {
                 try {
                     primary.close();
                 } catch (Exception ignored) {
+                }
+                String host = dataSpec.uri != null && dataSpec.uri.getHost() != null
+                        ? dataSpec.uri.getHost().toLowerCase()
+                        : "";
+                if (host.endsWith("emonsa4.workers.dev") || host.contains("jagobd")) {
+                    throw primaryError;
                 }
                 active = fallback;
                 return fallback.open(dataSpec);
@@ -650,6 +657,15 @@ public class RadioPlaybackService extends Service {
                             || exoPlayer.getPlaybackState() != Player.STATE_READY) {
                         return;
                     }
+                    if (!exoPlayer.getPlayWhenReady() && currentIsPlaying) {
+                        currentIsPlaying = false;
+                        currentIsBuffering = false;
+                        sIsPlaying = false;
+                        sIsBuffering = false;
+                        releaseLocks();
+                        syncForegroundAndWidgets();
+                        emitNativeState(null);
+                    }
                     return;
                 }
                 isSwitchingStation = false;
@@ -744,7 +760,20 @@ public class RadioPlaybackService extends Service {
                     return;
                 }
 
-                if (sameChannelRetryCount < 4) {
+                boolean isTerminalHttpCode = false;
+                Throwable cause = error.getCause();
+                while (cause != null) {
+                    if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                        int code = ((HttpDataSource.InvalidResponseCodeException) cause).responseCode;
+                        if (code == 403 || code == 404 || code == 410) {
+                            isTerminalHttpCode = true;
+                        }
+                        break;
+                    }
+                    cause = cause.getCause();
+                }
+
+                if (!isTerminalHttpCode && sameChannelRetryCount < 4) {
                     sameChannelRetryCount++;
                     long delayMs = sameChannelRetryCount * 1400L;
                     currentIsBuffering = true;
@@ -915,12 +944,24 @@ public class RadioPlaybackService extends Service {
             pausedByTransientFocus = false;
             sameChannelRetryCount = 0;
             currentIsPlaying = true;
-            currentIsBuffering = true;
             sIsPlaying = true;
-            sIsBuffering = true;
             sSessionActive = true;
             acquireLocks();
             requestRadioAudioFocus();
+            if (currentIsYouTube
+                    && exoPlayer != null
+                    && exoPlayer.getPlaybackState() == Player.STATE_READY) {
+                currentIsBuffering = false;
+                sIsBuffering = false;
+                exoPlayer.setVolume(currentIsMuted ? 0f : currentVolume);
+                exoPlayer.setPlayWhenReady(true);
+                exoPlayer.play();
+                syncForegroundAndWidgets();
+                emitNativeState(null);
+                return;
+            }
+            currentIsBuffering = true;
+            sIsBuffering = true;
             syncForegroundAndWidgets();
             emitNativeState(null);
             startExoMediaItem(currentStreamUrl);
@@ -1335,24 +1376,41 @@ public class RadioPlaybackService extends Service {
             String show = intent.getStringExtra(EXTRA_SHOW_TITLE);
             String stream = intent.getStringExtra(EXTRA_STREAM_URL);
             String fallback = intent.getStringExtra(EXTRA_FALLBACK_URL);
+            String ytVid = intent.getStringExtra(EXTRA_YOUTUBE_VIDEO_ID);
             if (id != null && !id.isEmpty()) currentStationId = id;
             if (name != null && !name.isEmpty()) currentStationName = name;
             if (freq != null && !freq.isEmpty()) currentFrequency = freq;
             if (show != null && !show.isEmpty()) currentShowTitle = show;
             if (stream != null && !stream.isEmpty()) currentStreamUrl = stream;
             if (fallback != null) currentFallbackUrl = fallback;
+            if (ytVid != null) currentYoutubeVideoId = ytVid;
+            currentInPlaylist = intent.getBooleanExtra(EXTRA_IN_PLAYLIST, currentInPlaylist);
             currentIsTvAudio = intent.getBooleanExtra(EXTRA_IS_TV_AUDIO, currentIsTvAudio);
             currentIsYouTube = intent.getBooleanExtra(EXTRA_IS_YOUTUBE, false);
             currentIsPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true);
             currentIsBuffering = intent.getBooleanExtra(EXTRA_IS_BUFFERING, false);
             currentLiveIcyTitle = "";
+            persistLastStation();
             if (currentIsPlaying) {
                 requestRadioAudioFocus();
             } else {
                 abandonRadioAudioFocus();
             }
         } else {
-            // Sticky restart after OS memory kill: resume last station seamlessly if URL exists
+            // Sticky restart after OS memory kill: resume last station seamlessly
+            if (currentIsYouTube && !currentYoutubeVideoId.isEmpty()) {
+                StationEntry restored = new StationEntry();
+                restored.id = currentStationId;
+                restored.name = currentStationName;
+                restored.frequency = currentFrequency;
+                restored.showTitle = currentShowTitle;
+                restored.streamUrl = currentStreamUrl;
+                restored.isTvAudio = false;
+                restored.isYouTube = true;
+                restored.youtubeVideoId = currentYoutubeVideoId;
+                playYouTubeStation(restored, currentInPlaylist);
+                return START_STICKY;
+            }
             if (!currentStreamUrl.isEmpty()) {
                 StationEntry restored = new StationEntry();
                 restored.id = currentStationId;

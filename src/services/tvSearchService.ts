@@ -1,6 +1,18 @@
 import { Station } from '../types/radio';
 
 const CUSTOM_TV_KEY = 'deshwave_custom_tv_v1';
+const TV_RECENT_SEARCHES_KEY = 'deshwave_tv_recent_searches_v1';
+
+export const DEFAULT_TV_SUGGESTIONS = [
+  'Somoy TV',
+  'Jamuna TV',
+  'T Sports',
+  'Channel i',
+  'NTV Bangladesh',
+  'Al Jazeera',
+  'BBC News',
+  'Bangladesh Cricket',
+];
 
 export interface TvSearchHit {
   id: string;
@@ -135,6 +147,90 @@ export async function searchLiveTvDirectory(rawQuery: string): Promise<TvSearchH
       return tokens.every((t) => hay.includes(t));
     })
     .slice(0, 18);
+}
+
+export async function fetchTvSuggestions(
+  rawQuery: string,
+  existingStations: Station[]
+): Promise<TvSearchHit[]> {
+  const trimmed = rawQuery.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return [];
+
+  if (canUseBackend()) {
+    try {
+      const resp = await fetch(`/api/tv-suggest?q=${encodeURIComponent(trimmed)}`);
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          suggestions?: TvSearchHit[];
+          results?: TvSearchHit[];
+        };
+        const items = data.suggestions ?? data.results;
+        if (Array.isArray(items) && items.length > 0) {
+          return items.slice(0, 8);
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+
+  const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+  const localHits: TvSearchHit[] = existingStations
+    .filter((s) => s.isTvAudio)
+    .filter((s) => {
+      const hay = `${s.name} ${s.currentShow} ${s.city} ${s.genre}`.toLowerCase();
+      return tokens.every((t) => hay.includes(t));
+    })
+    .map((s) => ({
+      id: s.id,
+      name: s.name.replace(/\s+Audio$/i, ''),
+      category: s.genre,
+      country: s.city || 'Bangladesh',
+      streamUrl: s.streamUrl,
+    }));
+
+  const m3uMatches = (clientM3uCache ?? []).filter((item) => {
+    const hay = `${item.name} ${item.category} ${item.country}`.toLowerCase();
+    return tokens.every((t) => hay.includes(t));
+  });
+
+  const merged: TvSearchHit[] = [];
+  const seen = new Set<string>();
+  for (const hit of [...localHits, ...m3uMatches]) {
+    if (seen.has(hit.streamUrl)) continue;
+    seen.add(hit.streamUrl);
+    merged.push(hit);
+    if (merged.length >= 8) break;
+  }
+  return merged;
+}
+
+export function loadRecentTvSearches(): string[] {
+  try {
+    const raw = localStorage.getItem(TV_RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 6)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentTvSearch(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return loadRecentTvSearches();
+  const next = [
+    trimmed,
+    ...loadRecentTvSearches().filter((q) => q.toLowerCase() !== trimmed.toLowerCase()),
+  ].slice(0, 6);
+  try {
+    localStorage.setItem(TV_RECENT_SEARCHES_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
 }
 
 function nextTvFrequency(existingStations: Station[]): { frequency: string; freqValue: number } {

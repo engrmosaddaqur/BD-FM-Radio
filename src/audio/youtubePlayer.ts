@@ -8,6 +8,7 @@ interface YTPlayerInstance {
   mute(): void;
   unMute(): void;
   getVideoData?(): { video_id?: string; title?: string; author?: string };
+  getPlayerState?(): number;
 }
 
 interface YTGlobal {
@@ -60,8 +61,14 @@ export class YouTubeAudioDriver {
   private player: YTPlayerInstance | null = null;
   private playerReady = false;
   private readyTimeoutId: number | null = null;
+  private watchdogIntervalId: number | null = null;
+  private loadNudgeTimeoutId: number | null = null;
+  private pauseRecoveryTimeoutId: number | null = null;
+  private pauseRecoveryCount = 0;
+  private shouldBePlaying = false;
   private activeToken = 0;
   private pendingRequest: YouTubePlayRequest | null = null;
+  private lastLoadedRequest: YouTubePlayRequest | null = null;
   private callbacks: YouTubeDriverCallbacks;
 
   constructor(callbacks: YouTubeDriverCallbacks) {
@@ -75,8 +82,44 @@ export class YouTubeAudioDriver {
     }
   }
 
+  private clearWatchdogTimers() {
+    if (this.watchdogIntervalId !== null) {
+      window.clearInterval(this.watchdogIntervalId);
+      this.watchdogIntervalId = null;
+    }
+    if (this.loadNudgeTimeoutId !== null) {
+      window.clearTimeout(this.loadNudgeTimeoutId);
+      this.loadNudgeTimeoutId = null;
+    }
+    if (this.pauseRecoveryTimeoutId !== null) {
+      window.clearTimeout(this.pauseRecoveryTimeoutId);
+      this.pauseRecoveryTimeoutId = null;
+    }
+  }
+
+  private startWatchdog() {
+    if (this.watchdogIntervalId !== null || typeof window === 'undefined') return;
+    this.watchdogIntervalId = window.setInterval(() => {
+      if (!this.shouldBePlaying || !this.player || !this.playerReady || !window.YT?.PlayerState) {
+        return;
+      }
+      try {
+        const st = this.player.getPlayerState?.();
+        const S = window.YT.PlayerState;
+        if (st === S.PAUSED || st === S.CUED || st === S.UNSTARTED) {
+          this.player.playVideo();
+        }
+      } catch {
+        // Ignore transient state errors
+      }
+    }, 1000);
+  }
+
   private destroyHostElement() {
     this.clearReadyTimeout();
+    this.clearWatchdogTimers();
+    this.shouldBePlaying = false;
+    this.pauseRecoveryCount = 0;
     this.player = null;
     this.playerReady = false;
     const host = document.getElementById('bd-fm-yt-audio-host');
@@ -110,11 +153,12 @@ export class YouTubeAudioDriver {
       container = document.createElement('div');
       container.id = 'bd-fm-yt-audio-wrap';
       container.style.position = 'fixed';
-      container.style.bottom = '0';
-      container.style.right = '0';
-      container.style.width = '2px';
-      container.style.height = '2px';
-      container.style.opacity = '0.01';
+      container.style.left = '0';
+      container.style.top = '0';
+      container.style.width = '320px';
+      container.style.height = '180px';
+      container.style.zIndex = '-1';
+      container.style.opacity = '1';
       container.style.pointerEvents = 'none';
       container.style.overflow = 'hidden';
 
@@ -182,6 +226,11 @@ export class YouTubeAudioDriver {
   }
 
   private applyRequest(player: YTPlayerInstance, req: YouTubePlayRequest) {
+    this.shouldBePlaying = true;
+    this.pauseRecoveryCount = 0;
+    this.lastLoadedRequest = req;
+    this.startWatchdog();
+
     player.setVolume(Math.round(Math.max(0, Math.min(1, req.volume)) * 100));
     if (req.isMuted) {
       player.mute();
@@ -201,6 +250,26 @@ export class YouTubeAudioDriver {
     } else if (req.searchQuery) {
       player.loadPlaylist({ list: req.searchQuery, listType: 'search', index: 0 });
     }
+
+    if (this.loadNudgeTimeoutId !== null) {
+      window.clearTimeout(this.loadNudgeTimeoutId);
+    }
+    const nudgeToken = this.activeToken;
+    this.loadNudgeTimeoutId = window.setTimeout(() => {
+      this.loadNudgeTimeoutId = null;
+      if (nudgeToken !== this.activeToken || !this.shouldBePlaying || !this.player || !window.YT?.PlayerState) {
+        return;
+      }
+      try {
+        const st = this.player.getPlayerState?.();
+        const S = window.YT.PlayerState;
+        if (st === S.CUED || st === S.UNSTARTED || st === S.PAUSED) {
+          this.player.playVideo();
+        }
+      } catch {
+        // Ignore
+      }
+    }, 900);
   }
 
   private createPlayerInstance(
@@ -265,7 +334,7 @@ export class YouTubeAudioDriver {
           if (ev.data === S.BUFFERING) {
             this.callbacks.onState('buffering', null);
           } else if (ev.data === S.CUED || ev.data === S.UNSTARTED) {
-            if (this.pendingRequest) {
+            if (this.shouldBePlaying || this.pendingRequest) {
               try {
                 ev.target.playVideo();
               } catch {
@@ -273,9 +342,43 @@ export class YouTubeAudioDriver {
               }
             }
           } else if (ev.data === S.PLAYING) {
+            this.pauseRecoveryCount = 0;
+            if (this.pauseRecoveryTimeoutId !== null) {
+              window.clearTimeout(this.pauseRecoveryTimeoutId);
+              this.pauseRecoveryTimeoutId = null;
+            }
             const title = ev.target.getVideoData?.()?.title?.trim() || null;
             this.callbacks.onState('playing', title);
           } else if (ev.data === S.PAUSED) {
+            if (this.shouldBePlaying) {
+              // Synchronously counter Chromium background/visibility auto-pause before grace window expires
+              try {
+                ev.target.playVideo();
+              } catch {
+                // Ignore
+              }
+              if (this.pauseRecoveryCount < 45) {
+                this.pauseRecoveryCount += 1;
+                if (this.pauseRecoveryTimeoutId !== null) {
+                  window.clearTimeout(this.pauseRecoveryTimeoutId);
+                }
+                const retryToken = this.activeToken;
+                this.pauseRecoveryTimeoutId = window.setTimeout(() => {
+                  this.pauseRecoveryTimeoutId = null;
+                  if (retryToken !== this.activeToken || !this.shouldBePlaying || !this.player) {
+                    return;
+                  }
+                  try {
+                    const st = this.player.getPlayerState?.();
+                    if (st === S.PAUSED || st === S.CUED) {
+                      this.player.playVideo();
+                    }
+                  } catch {
+                    // Ignore
+                  }
+                }, 65);
+              }
+            }
             this.callbacks.onState('paused', null);
           } else if (ev.data === S.ENDED) {
             this.callbacks.onState('ended', null);
@@ -297,7 +400,11 @@ export class YouTubeAudioDriver {
 
   play(req: YouTubePlayRequest): void {
     const token = ++this.activeToken;
+    this.shouldBePlaying = true;
+    this.pauseRecoveryCount = 0;
     this.pendingRequest = req;
+    this.lastLoadedRequest = req;
+    this.startWatchdog();
     this.callbacks.onState('buffering', null);
 
     // Synchronous path when API & prewarmed player are already ready (preserves mobile tap gesture)
@@ -329,12 +436,20 @@ export class YouTubeAudioDriver {
       })
       .catch((err) => {
         if (token === this.activeToken) {
+          this.shouldBePlaying = false;
+          this.clearWatchdogTimers();
           this.callbacks.onError((err as Error)?.message || 'YouTube player failed to load.');
         }
       });
   }
 
+  canResume(): boolean {
+    return Boolean(this.player && this.playerReady && (this.pendingRequest || this.lastLoadedRequest));
+  }
+
   pause() {
+    this.shouldBePlaying = false;
+    this.clearWatchdogTimers();
     this.pendingRequest = null;
     if (this.player && this.playerReady) {
       try {
@@ -346,18 +461,44 @@ export class YouTubeAudioDriver {
   }
 
   resume() {
+    this.shouldBePlaying = true;
+    if (!this.pendingRequest && this.lastLoadedRequest) {
+      this.pendingRequest = this.lastLoadedRequest;
+    }
+    this.startWatchdog();
     if (this.player && this.playerReady) {
       try {
         this.player.playVideo();
       } catch {
         // Ignore
       }
+      const token = this.activeToken;
+      window.setTimeout(() => {
+        if (token !== this.activeToken || !this.shouldBePlaying || !this.player || !window.YT?.PlayerState) {
+          return;
+        }
+        try {
+          const st = this.player.getPlayerState?.();
+          const S = window.YT.PlayerState;
+          if (st === S.PAUSED || st === S.CUED || st === S.UNSTARTED) {
+            this.player.playVideo();
+          }
+        } catch {
+          // Ignore
+        }
+      }, 150);
+    } else if (this.lastLoadedRequest) {
+      this.play(this.lastLoadedRequest);
     }
   }
 
   stop() {
     this.activeToken++;
+    this.shouldBePlaying = false;
+    this.pauseRecoveryCount = 0;
+    this.clearWatchdogTimers();
     this.pendingRequest = null;
+    this.lastLoadedRequest = null;
     this.clearReadyTimeout();
     if (this.player && this.playerReady) {
       try {
@@ -372,6 +513,10 @@ export class YouTubeAudioDriver {
     if (this.pendingRequest) {
       this.pendingRequest.volume = volume;
       this.pendingRequest.isMuted = isMuted;
+    }
+    if (this.lastLoadedRequest) {
+      this.lastLoadedRequest.volume = volume;
+      this.lastLoadedRequest.isMuted = isMuted;
     }
     if (this.player && this.playerReady) {
       try {

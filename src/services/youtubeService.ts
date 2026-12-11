@@ -2,6 +2,20 @@ import { Station, YouTubePlaylist, YouTubeTrack } from '../types/radio';
 
 const CUSTOM_YT_KEY = 'deshwave_youtube_stations_v1';
 const YT_PLAYLISTS_KEY = 'deshwave_youtube_playlists_v1';
+const YT_RECENT_SEARCHES_KEY = 'deshwave_yt_recent_searches_v1';
+const LEGACY_DEAD_YT_ID = 'jfKfPfyJRdk';
+const ACTIVE_LOFI_YT_ID = 'rFZHOHl-L8A';
+
+export const DEFAULT_YOUTUBE_SUGGESTIONS = [
+  'Bangla Lofi Song',
+  'Bangla Folk Jukebox',
+  'Arijit Singh Bangla Songs',
+  'Habib Wahid Songs',
+  'Coke Studio Bangla',
+  'Tahsan Acoustic Mix',
+  'Lalon Geeti Radio',
+  'Rabindra Sangeet Audio',
+];
 
 export interface YouTubeSearchHit {
   videoId: string;
@@ -179,49 +193,53 @@ export async function searchYouTubeVideos(query: string): Promise<YouTubeSearchH
     }
   }
 
-  // Fallback for Capacitor Android APK (no local Node server)
-  const pipedInstances = [
-    'https://pipedapi.kavin.rocks',
-    'https://pipedapi.adminforge.de',
+  // Fallback for Capacitor Android APK (no local Node server) using public Invidious instances
+  const invidiousInstances = [
+    'https://inv.nadeko.net',
+    'https://yewtu.be',
+    'https://invidious.nerdvpn.de',
   ];
-  for (const base of pipedInstances) {
+  for (const base of invidiousInstances) {
     try {
       const resp = await fetch(
-        `${base}/search?q=${encodeURIComponent(trimmed)}&filter=videos`
+        `${base}/api/v1/search?q=${encodeURIComponent(trimmed)}&type=video`
       );
       if (!resp.ok) continue;
-      const data = (await resp.json()) as {
-        items?: Array<{
-          url?: string;
-          title?: string;
-          uploaderName?: string;
-          thumbnail?: string;
-          duration?: number;
-        }>;
-      };
-      const hits: YouTubeSearchHit[] = (data.items ?? [])
+      const data = (await resp.json()) as Array<{
+        videoId?: string;
+        title?: string;
+        author?: string;
+        lengthSeconds?: number;
+        liveNow?: boolean;
+        videoThumbnails?: Array<{ url?: string; quality?: string }>;
+      }>;
+      if (!Array.isArray(data)) continue;
+      const hits: YouTubeSearchHit[] = data
         .map((item) => {
-          const m = item.url?.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-          const videoId = m?.[1];
-          if (!videoId || !item.title) return null;
-          const isLive = item.duration === -1;
+          const videoId = item.videoId;
+          if (!videoId || !item.title || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+          const isLive = Boolean(item.liveNow || item.lengthSeconds === 0);
           const dur =
-            typeof item.duration === 'number' && item.duration > 0
-              ? `${Math.floor(item.duration / 60)}:${String(item.duration % 60).padStart(2, '0')}`
+            typeof item.lengthSeconds === 'number' && item.lengthSeconds > 0
+              ? `${Math.floor(item.lengthSeconds / 60)}:${String(item.lengthSeconds % 60).padStart(2, '0')}`
               : isLive
                 ? 'LIVE'
                 : '';
+          const thumb =
+            item.videoThumbnails?.find((t) => t.quality === 'medium' || t.quality === 'high')?.url ||
+            item.videoThumbnails?.[0]?.url ||
+            `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
           return {
             videoId,
             title: item.title,
-            channel: item.uploaderName || 'YouTube',
+            channel: item.author || 'YouTube',
             durationLabel: dur,
             isLive,
-            thumbnailUrl: item.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+            thumbnailUrl: thumb,
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null)
-        .slice(0, 10);
+        .slice(0, 12);
       if (hits.length > 0) return hits;
     } catch {
       // Try next instance
@@ -229,6 +247,75 @@ export async function searchYouTubeVideos(query: string): Promise<YouTubeSearchH
   }
 
   return [];
+}
+
+export async function fetchYouTubeSuggestions(query: string): Promise<string[]> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    return DEFAULT_YOUTUBE_SUGGESTIONS;
+  }
+
+  if (canUseBackend()) {
+    try {
+      const resp = await fetch(`/api/yt-suggest?q=${encodeURIComponent(trimmed)}`);
+      if (resp.ok) {
+        const data = (await resp.json()) as { suggestions?: string[] };
+        if (Array.isArray(data.suggestions) && data.suggestions.length > 0) {
+          return data.suggestions.slice(0, 8);
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+
+  try {
+    const resp = await fetch(
+      `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=${encodeURIComponent(trimmed)}`
+    );
+    if (resp.ok) {
+      const json = (await resp.json()) as [string, string[]];
+      if (Array.isArray(json?.[1]) && json[1].length > 0) {
+        return json[1].filter((s) => typeof s === 'string' && s.trim().length > 0).slice(0, 8);
+      }
+    }
+  } catch {
+    // Fallback to matching defaults
+  }
+
+  const lower = trimmed.toLowerCase();
+  const matchedDefaults = DEFAULT_YOUTUBE_SUGGESTIONS.filter((s) =>
+    s.toLowerCase().includes(lower)
+  );
+  return matchedDefaults.length > 0 ? matchedDefaults : [];
+}
+
+export function loadRecentYouTubeSearches(): string[] {
+  try {
+    const raw = localStorage.getItem(YT_RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 6)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentYouTubeSearch(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return loadRecentYouTubeSearches();
+  const next = [
+    trimmed,
+    ...loadRecentYouTubeSearches().filter((q) => q.toLowerCase() !== trimmed.toLowerCase()),
+  ].slice(0, 6);
+  try {
+    localStorage.setItem(YT_RECENT_SEARCHES_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
 }
 
 export async function fetchYouTubePlaylist(
@@ -274,41 +361,43 @@ export async function fetchYouTubePlaylist(
     }
   }
 
-  const pipedInstances = [
-    'https://pipedapi.kavin.rocks',
-    'https://pipedapi.adminforge.de',
+  const invidiousInstances = [
+    'https://inv.nadeko.net',
+    'https://yewtu.be',
+    'https://invidious.nerdvpn.de',
   ];
-  for (const base of pipedInstances) {
+  for (const base of invidiousInstances) {
     try {
-      const resp = await fetch(`${base}/playlists/${encodeURIComponent(cleanId)}`);
+      const resp = await fetch(`${base}/api/v1/playlists/${encodeURIComponent(cleanId)}`);
       if (!resp.ok) continue;
       const data = (await resp.json()) as {
-        name?: string;
-        uploader?: string;
-        relatedStreams?: Array<{
-          url?: string;
+        title?: string;
+        author?: string;
+        videos?: Array<{
+          videoId?: string;
           title?: string;
-          uploaderName?: string;
-          thumbnail?: string;
-          duration?: number;
+          author?: string;
+          lengthSeconds?: number;
+          videoThumbnails?: Array<{ url?: string }>;
         }>;
       };
-      const tracks: YouTubeTrack[] = (data.relatedStreams ?? [])
+      const tracks: YouTubeTrack[] = (data.videos ?? [])
         .map((item, idx) => {
-          const m = item.url?.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-          const videoId = m?.[1];
-          if (!videoId || !item.title) return null;
+          const videoId = item.videoId;
+          if (!videoId || !item.title || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
           const dur =
-            typeof item.duration === 'number' && item.duration > 0
-              ? `${Math.floor(item.duration / 60)}:${String(item.duration % 60).padStart(2, '0')}`
+            typeof item.lengthSeconds === 'number' && item.lengthSeconds > 0
+              ? `${Math.floor(item.lengthSeconds / 60)}:${String(item.lengthSeconds % 60).padStart(2, '0')}`
               : undefined;
           return {
             id: `yt-trk-${videoId}-${idx}`,
             videoId,
             title: item.title,
-            channel: item.uploaderName || data.uploader || 'YouTube',
+            channel: item.author || data.author || 'YouTube',
             durationLabel: dur,
-            thumbnailUrl: item.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+            thumbnailUrl:
+              item.videoThumbnails?.[0]?.url ||
+              `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           } as YouTubeTrack;
         })
         .filter((x): x is YouTubeTrack => x !== null)
@@ -317,8 +406,8 @@ export async function fetchYouTubePlaylist(
       if (tracks.length > 0) {
         return {
           playlistId: cleanId,
-          title: data.name || 'YouTube Playlist',
-          channel: data.uploader || 'YouTube',
+          title: data.title || 'YouTube Playlist',
+          channel: data.author || 'YouTube',
           tracks,
         };
       }
@@ -436,15 +525,25 @@ export function loadCustomYouTubeStations(): Station[] {
     const raw = localStorage.getItem(CUSTOM_YT_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as Station[];
-    return Array.isArray(parsed)
-      ? parsed.filter(
-          (s) =>
-            s &&
-            s.id &&
-            s.isYouTube &&
-            (s.youtubeVideoId || s.youtubePlaylistId || s.youtubeSearchQuery)
-        )
-      : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (s) =>
+          s &&
+          s.id &&
+          s.isYouTube &&
+          (s.youtubeVideoId || s.youtubePlaylistId || s.youtubeSearchQuery)
+      )
+      .map((s) =>
+        s.youtubeVideoId === LEGACY_DEAD_YT_ID
+          ? {
+              ...s,
+              youtubeVideoId: ACTIVE_LOFI_YT_ID,
+              streamUrl: `https://www.youtube.com/watch?v=${ACTIVE_LOFI_YT_ID}`,
+              artworkUrl: `https://i.ytimg.com/vi/${ACTIVE_LOFI_YT_ID}/hqdefault.jpg`,
+            }
+          : s
+      );
   } catch {
     return [];
   }
@@ -482,10 +581,10 @@ const DEFAULT_PLAYLISTS: YouTubePlaylist[] = [
       },
       {
         id: 'seed-trk-3',
-        videoId: 'jfKfPfyJRdk',
+        videoId: ACTIVE_LOFI_YT_ID,
         title: 'Lofi Beats Radio',
         channel: 'Lofi Girl',
-        thumbnailUrl: 'https://i.ytimg.com/vi/jfKfPfyJRdk/hqdefault.jpg',
+        thumbnailUrl: `https://i.ytimg.com/vi/${ACTIVE_LOFI_YT_ID}/hqdefault.jpg`,
       },
     ],
   },
@@ -497,7 +596,20 @@ export function loadYouTubePlaylists(): YouTubePlaylist[] {
     if (!raw) return DEFAULT_PLAYLISTS;
     const parsed = JSON.parse(raw) as YouTubePlaylist[];
     if (Array.isArray(parsed)) {
-      return parsed.filter((p) => p && p.id && p.name && Array.isArray(p.tracks));
+      return parsed
+        .filter((p) => p && p.id && p.name && Array.isArray(p.tracks))
+        .map((p) => ({
+          ...p,
+          tracks: p.tracks.map((t) =>
+            t.videoId === LEGACY_DEAD_YT_ID
+              ? {
+                  ...t,
+                  videoId: ACTIVE_LOFI_YT_ID,
+                  thumbnailUrl: `https://i.ytimg.com/vi/${ACTIVE_LOFI_YT_ID}/hqdefault.jpg`,
+                }
+              : t
+          ),
+        }));
     }
     return DEFAULT_PLAYLISTS;
   } catch {

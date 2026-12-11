@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
+  Clock,
   Compass,
   Headphones,
   Heart,
@@ -9,7 +10,9 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Sparkles,
   Tv,
+  X,
   Youtube,
 } from 'lucide-react';
 import { fmEngine } from './audio/fmEngine';
@@ -50,6 +53,10 @@ const THEME_KEY = 'deshwave_theme_v1';
 const PRESETS_KEY = 'deshwave_presets_v1';
 const RECENT_KEY = 'deshwave_recent_v1';
 const ALARM_KEY = 'deshwave_alarm_v1';
+const LAST_STATION_KEY = 'deshwave_last_station_v1';
+const EXPLORE_RECENT_KEY = 'deshwave_explore_recent_v1';
+
+const EXPLORE_QUICK_CHIPS = ['News', 'Sports', 'Dhaka', 'Music', 'Folk', 'Quran', 'YouTube'];
 
 const DEFAULT_FAVORITES = [
   'radio-foorti-880',
@@ -106,14 +113,48 @@ function getStationBroadcastMode(station: Station): BroadcastMode {
   return 'fm';
 }
 
-export default function App() {
-  const [stations, setStations] = useState<Station[]>(() => [
+function buildInitialStations(): Station[] {
+  return [
     ...loadCachedStations(STATIONS),
     ...loadCustomTvStations(),
     ...loadCustomYouTubeStations(),
-  ]);
-  const [activeStation, setActiveStation] = useState<Station>(() => loadCachedStations(STATIONS)[0]);
-  const [dialFreq, setDialFreq] = useState<number>(() => loadCachedStations(STATIONS)[0].freqValue);
+  ];
+}
+
+function getInitialActiveStation(allStations: Station[]): Station {
+  try {
+    const savedId = localStorage.getItem(LAST_STATION_KEY);
+    if (savedId) {
+      const found = allStations.find((s) => s.id === savedId);
+      if (found) return found;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return allStations[0];
+}
+
+function loadExploreRecents(): string[] {
+  try {
+    const raw = localStorage.getItem(EXPLORE_RECENT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 6)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export default function App() {
+  const [stations, setStations] = useState<Station[]>(() => buildInitialStations());
+  const [activeStation, setActiveStation] = useState<Station>(() =>
+    getInitialActiveStation(buildInitialStations())
+  );
+  const [dialFreq, setDialFreq] = useState<number>(
+    () => getInitialActiveStation(buildInitialStations()).freqValue
+  );
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [isStaticOnly, setIsStaticOnly] = useState(false);
@@ -128,16 +169,17 @@ export default function App() {
   );
 
   const [activeTab, setActiveTab] = useState<MainTab>('home');
-  const [broadcastMode, setBroadcastMode] = useState<BroadcastMode>('fm');
+  const [broadcastMode, setBroadcastMode] = useState<BroadcastMode>(() =>
+    getStationBroadcastMode(getInitialActiveStation(buildInitialStations()))
+  );
   const [favoritesSubTab, setFavoritesSubTab] = useState<FavoritesSubTab>('channels');
   const [searchQuery, setSearchQuery] = useState('');
+  const [exploreDropdownOpen, setExploreDropdownOpen] = useState(false);
+  const [exploreActiveIdx, setExploreActiveIdx] = useState(-1);
+  const [exploreRecents, setExploreRecents] = useState<string[]>(() => loadExploreRecents());
 
   const [favorites, setFavorites] = useState<string[]>(() => {
-    const validIds = new Set([
-      ...STATIONS.map((s) => s.id),
-      ...loadCustomTvStations().map((s) => s.id),
-      ...loadCustomYouTubeStations().map((s) => s.id),
-    ]);
+    const validIds = new Set(buildInitialStations().map((s) => s.id));
     try {
       const saved = localStorage.getItem(FAVORITES_KEY);
       if (saved) {
@@ -151,7 +193,7 @@ export default function App() {
   });
 
   const [presets, setPresets] = useState<(string | null)[]>(() => {
-    const validIds = new Set(STATIONS.map((s) => s.id));
+    const validIds = new Set(buildInitialStations().map((s) => s.id));
     try {
       const saved = localStorage.getItem(PRESETS_KEY);
       if (saved) {
@@ -169,7 +211,7 @@ export default function App() {
   });
 
   const [recentlyPlayed, setRecentlyPlayed] = useState<string[]>(() => {
-    const validIds = new Set(STATIONS.map((s) => s.id));
+    const validIds = new Set(buildInitialStations().map((s) => s.id));
     try {
       const saved = localStorage.getItem(RECENT_KEY);
       if (saved) {
@@ -248,9 +290,27 @@ export default function App() {
   const shuffleOrderRef = useRef<{ playlistId: string; order: number[] } | null>(null);
   const lastAlarmFiredMinuteRef = useRef<string>('');
   const pendingStationSwitchRef = useRef<{ id: string; until: number } | null>(null);
+  const exploreWrapperRef = useRef<HTMLDivElement>(null);
 
   const pushRecent = useCallback((stationId: string) => {
     setRecentlyPlayed((prev) => [stationId, ...prev.filter((id) => id !== stationId)].slice(0, 6));
+  }, []);
+
+  const saveExploreRecent = useCallback((term: string) => {
+    const trimmed = term.trim();
+    if (!trimmed) return;
+    setExploreRecents((prev) => {
+      const next = [
+        trimmed,
+        ...prev.filter((q) => q.toLowerCase() !== trimmed.toLowerCase()),
+      ].slice(0, 6);
+      try {
+        localStorage.setItem(EXPLORE_RECENT_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
   }, []);
 
   useEffect(() => {
@@ -324,6 +384,27 @@ export default function App() {
       // Ignore storage errors
     }
   }, [alarmEnabled, alarmTime]);
+
+  useEffect(() => {
+    if (activeStation?.id && !activeStation.id.startsWith('yt-pl-')) {
+      try {
+        localStorage.setItem(LAST_STATION_KEY, activeStation.id);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [activeStation.id]);
+
+  useEffect(() => {
+    const onOutside = (ev: MouseEvent) => {
+      if (exploreWrapperRef.current && !exploreWrapperRef.current.contains(ev.target as Node)) {
+        setExploreDropdownOpen(false);
+        setExploreActiveIdx(-1);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, []);
 
   useEffect(() => {
     const unsubAudio = fmEngine.subscribe((status) => {
@@ -517,7 +598,7 @@ export default function App() {
         if (isPlayingRef.current) {
           fmEngine.pause();
         } else {
-          void fmEngine.playStation(station);
+          void fmEngine.resumeOrPlay(station);
         }
       } else {
         handleSelectStation(station, true);
@@ -530,7 +611,7 @@ export default function App() {
     if (isPlayingRef.current) {
       fmEngine.pause();
     } else {
-      void fmEngine.playStation(activeStationRef.current);
+      void fmEngine.resumeOrPlay(activeStationRef.current);
     }
   }, []);
 
@@ -597,7 +678,7 @@ export default function App() {
 
   useEffect(() => {
     fmEngine.registerMediaSessionHandlers({
-      onPlay: () => void fmEngine.playStation(activeStationRef.current),
+      onPlay: () => void fmEngine.resumeOrPlay(activeStationRef.current),
       onPause: () => fmEngine.pause(),
       onPrev: () => handleStepStation(-1),
       onNext: () => handleStepStation(1),
@@ -1130,11 +1211,34 @@ export default function App() {
         s.name.toLowerCase().includes(q) ||
         s.city.toLowerCase().includes(q) ||
         s.host.toLowerCase().includes(q) ||
+        s.genre.toLowerCase().includes(q) ||
         s.currentShow.toLowerCase().includes(q) ||
         s.frequency.includes(q);
       return q ? matchesQuery : matchesMode;
     });
   }, [stations, broadcastMode, searchQuery]);
+
+  const exploreSuggestions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const scored = stations
+      .map((s) => {
+        const nameLower = s.name.toLowerCase();
+        const hay = `${s.name} ${s.city} ${s.host} ${s.genre} ${s.currentShow} ${s.frequency}`.toLowerCase();
+        if (!hay.includes(q)) return null;
+        let score = 1;
+        if (nameLower.startsWith(q)) score += 6;
+        else if (nameLower.includes(q)) score += 3;
+        if (s.frequency.includes(q)) score += 3;
+        if (getStationBroadcastMode(s) === broadcastMode) score += 1;
+        return { station: s, score };
+      })
+      .filter((x): x is { station: Station; score: number } => x !== null)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 7)
+      .map((x) => x.station);
+    return scored;
+  }, [stations, searchQuery, broadcastMode]);
 
   const favoriteStations = useMemo(
     () => stations.filter((s) => favorites.includes(s.id)),
@@ -1152,9 +1256,17 @@ export default function App() {
   const isActiveStationFav = favorites.includes(activeStation.id);
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F4F7FA] text-slate-900 dark:bg-[#050914] dark:text-white">
-      {/* Top Bar */}
-      <header className="lg:sticky lg:top-0 z-30 h-14 pt-safe bg-[#F4F7FA]/90 dark:bg-[#050914]/95 backdrop-blur-md border-b border-slate-200/80 dark:border-white/5">
+    <div className="relative min-h-screen bg-[#F4F7FA] text-slate-900 dark:bg-[#050914] dark:text-white">
+      {/* In-viewport behind opaque UI shell so Chromium/WebView keep YouTube audio alive in background with zero visible video box */}
+      <div
+        id="bd-fm-yt-audio-mount"
+        aria-hidden="true"
+        className="fixed top-0 left-0 w-[320px] h-[180px] z-0 opacity-100 pointer-events-none overflow-hidden"
+      />
+
+      <div className="relative z-10 min-h-screen flex flex-col bg-[#F4F7FA] text-slate-900 dark:bg-[#050914] dark:text-white">
+        {/* Top Bar */}
+        <header className="lg:sticky lg:top-0 z-30 h-14 pt-safe bg-[#F4F7FA]/90 dark:bg-[#050914]/95 backdrop-blur-md border-b border-slate-200/80 dark:border-white/5">
         <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-4">
           {/* Brand Lockup matching screenshot */}
           <button
@@ -1295,13 +1407,6 @@ export default function App() {
             </button>
           </div>
         </div>
-
-        {/* Audio-only YouTube mount kept permanently attached at 2px so playback works without any visible video box */}
-        <div
-          id="bd-fm-yt-audio-mount"
-          aria-hidden="true"
-          className="fixed bottom-0 right-0 w-[2px] h-[2px] opacity-[0.01] pointer-events-none overflow-hidden"
-        />
 
         {/* HOME TAB */}
         {activeTab === 'home' && (
@@ -1589,36 +1694,208 @@ export default function App() {
               </>
             )}
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="relative flex-1">
-                <Search
-                  className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search BD radio, Somoy TV, T Sports, YouTube, or MHz..."
-                  aria-label="Search Bangladesh stations, TV channels, and YouTube"
-                  className="w-full min-h-[44px] pl-10 pr-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
-                />
-              </div>
-
-              {broadcastMode !== 'youtube' && (
-                <button
-                  type="button"
-                  onClick={() => void handleFetchLiveDirectory()}
-                  disabled={directoryLoading}
-                  className="min-h-[44px] px-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 flex items-center justify-center gap-2 shrink-0 disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`w-4 h-4 text-emerald-500 ${directoryLoading ? 'animate-spin' : ''}`}
+            <div className="space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="relative flex-1" ref={exploreWrapperRef}>
+                  <Search
+                    className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
                     aria-hidden="true"
                   />
-                  <span>Load More BD Radio</span>
-                </button>
-              )}
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onFocus={() => setExploreDropdownOpen(true)}
+                    onKeyDown={(e: ReactKeyboardEvent<HTMLInputElement>) => {
+                      const hasQ = searchQuery.trim().length > 0;
+                      const listLen = hasQ ? exploreSuggestions.length : exploreRecents.length;
+                      if (!exploreDropdownOpen || listLen === 0) {
+                        if (e.key === 'ArrowDown' && listLen > 0) {
+                          setExploreDropdownOpen(true);
+                        }
+                        return;
+                      }
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setExploreActiveIdx((prev) => (prev < listLen - 1 ? prev + 1 : 0));
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setExploreActiveIdx((prev) => (prev > 0 ? prev - 1 : listLen - 1));
+                      } else if (e.key === 'Enter' && exploreActiveIdx >= 0) {
+                        e.preventDefault();
+                        if (hasQ) {
+                          const picked = exploreSuggestions[exploreActiveIdx];
+                          if (picked) {
+                            saveExploreRecent(picked.name);
+                            setExploreDropdownOpen(false);
+                            handleSelectStation(picked, true);
+                          }
+                        } else {
+                          const term = exploreRecents[exploreActiveIdx];
+                          if (term) {
+                            setSearchQuery(term);
+                            setExploreDropdownOpen(false);
+                          }
+                        }
+                      } else if (e.key === 'Escape') {
+                        setExploreDropdownOpen(false);
+                        setExploreActiveIdx(-1);
+                      }
+                    }}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
+                      setExploreDropdownOpen(true);
+                      setExploreActiveIdx(-1);
+                    }}
+                    placeholder="Search BD radio, Somoy TV, T Sports, YouTube, or MHz..."
+                    aria-label="Search Bangladesh stations, TV channels, and YouTube"
+                    autoComplete="off"
+                    className="w-full min-h-[44px] pl-10 pr-10 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setExploreActiveIdx(-1);
+                      }}
+                      aria-label="Clear directory search"
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-white absolute right-2 top-1/2 -translate-y-1/2"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+
+                  {/* Explore Instant Suggestions Dropdown */}
+                  {exploreDropdownOpen &&
+                    ((searchQuery.trim() && exploreSuggestions.length > 0) ||
+                      (!searchQuery.trim() && exploreRecents.length > 0)) && (
+                      <div
+                        role="listbox"
+                        aria-label="Directory search suggestions"
+                        className="absolute left-0 right-0 top-full mt-1.5 z-30 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/15 shadow-xl overflow-hidden"
+                      >
+                        <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-white/10 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          {searchQuery.trim() ? (
+                            <>
+                              <Sparkles className="w-3 h-3 text-emerald-500" aria-hidden="true" />
+                              <span>Instant Channel Matches</span>
+                            </>
+                          ) : (
+                            <>
+                              <Clock className="w-3 h-3 text-emerald-500" aria-hidden="true" />
+                              <span>Recent Searches</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="max-h-64 overflow-y-auto divide-y divide-slate-100/70 dark:divide-white/5">
+                          {searchQuery.trim()
+                            ? exploreSuggestions.map((st, idx) => {
+                                const highlighted = idx === exploreActiveIdx;
+                                return (
+                                  <button
+                                    key={st.id}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={highlighted}
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      saveExploreRecent(st.name);
+                                      setExploreDropdownOpen(false);
+                                      handleSelectStation(st, true);
+                                    }}
+                                    className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 transition-colors ${
+                                      highlighted
+                                        ? 'bg-emerald-500/15'
+                                        : 'hover:bg-slate-50 dark:hover:bg-white/5'
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <p className="text-xs sm:text-sm font-medium text-slate-900 dark:text-white truncate">
+                                        {st.name}
+                                      </p>
+                                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                        {st.frequency} MHz · {st.region} · {st.city}
+                                      </p>
+                                    </div>
+                                    <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                                      Tune
+                                    </span>
+                                  </button>
+                                );
+                              })
+                            : exploreRecents.map((term, idx) => {
+                                const highlighted = idx === exploreActiveIdx;
+                                return (
+                                  <button
+                                    key={`${term}-${idx}`}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={highlighted}
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      setSearchQuery(term);
+                                      setExploreDropdownOpen(false);
+                                    }}
+                                    className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs sm:text-sm transition-colors ${
+                                      highlighted
+                                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                        : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5'
+                                    }`}
+                                  >
+                                    <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                                    <span className="truncate flex-1">{term}</span>
+                                  </button>
+                                );
+                              })}
+                        </div>
+                      </div>
+                    )}
+                </div>
+
+                {broadcastMode !== 'youtube' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleFetchLiveDirectory()}
+                    disabled={directoryLoading}
+                    className="min-h-[44px] px-4 rounded-2xl bg-white dark:bg-[#0B1222] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 flex items-center justify-center gap-2 shrink-0 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-4 h-4 text-emerald-500 ${directoryLoading ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>Load More BD Radio</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Explore Quick Filter Chips */}
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                {EXPLORE_QUICK_CHIPS.map((chip) => {
+                  const active = searchQuery.trim().toLowerCase() === chip.toLowerCase();
+                  return (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => {
+                        if (active) {
+                          setSearchQuery('');
+                        } else {
+                          setSearchQuery(chip);
+                          saveExploreRecent(chip);
+                        }
+                        setExploreDropdownOpen(false);
+                      }}
+                      className={`min-h-[30px] px-3 rounded-full text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
+                        active
+                          ? 'bg-emerald-500 text-white border-emerald-500'
+                          : 'bg-white dark:bg-[#0B1222] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-emerald-500/50'
+                      }`}
+                    >
+                      {chip}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {directoryNotice && (
@@ -1713,6 +1990,11 @@ export default function App() {
                       onDelete={
                         station.isCustomYouTube || station.isCustomTv
                           ? handleDeleteCustomStation
+                          : undefined
+                      }
+                      onAddToPlaylist={
+                        station.isYouTube && station.youtubeVideoId
+                          ? (st) => handleAddStationToPlaylist(st)
                           : undefined
                       }
                     />
@@ -1828,6 +2110,7 @@ export default function App() {
         onStepStation={handleStepStation}
         onToggleMute={handleToggleMute}
       />
+      </div>
     </div>
   );
 }

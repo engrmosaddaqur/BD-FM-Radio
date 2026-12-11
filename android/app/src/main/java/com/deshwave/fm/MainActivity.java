@@ -46,6 +46,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        mainHandler.removeCallbacksAndMessages(null);
         keepWebViewActiveForSession();
     }
 
@@ -61,7 +62,9 @@ public class MainActivity extends BridgeActivity {
         super.onStop();
         keepWebViewActiveForSession();
         mainHandler.postDelayed(this::keepWebViewActiveForSession, 150);
-        mainHandler.postDelayed(this::keepWebViewActiveForSession, 400);
+        mainHandler.postDelayed(this::keepWebViewActiveForSession, 500);
+        mainHandler.postDelayed(this::keepWebViewActiveForSession, 1400);
+        mainHandler.postDelayed(this::keepWebViewActiveForSession, 3200);
     }
 
     @Override
@@ -70,11 +73,18 @@ public class MainActivity extends BridgeActivity {
         keepWebViewActiveForSession();
     }
 
+    @Override
+    public void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
+        super.onDestroy();
+    }
+
     private void keepWebViewActiveForSession() {
         if (RadioPlaybackService.isSessionActive()
                 && getBridge() != null
                 && getBridge().getWebView() != null) {
             WebView webView = getBridge().getWebView();
+            webView.setNetworkAvailable(true);
             webView.onResume();
             webView.resumeTimers();
         }
