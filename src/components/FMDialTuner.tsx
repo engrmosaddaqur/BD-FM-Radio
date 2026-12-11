@@ -176,19 +176,11 @@ export function FMDialTuner({
               {isStaticOnly
                 ? 'Between Stations'
                 : liveTitle
-                  ? `${activeStation.frequency} ${activeStation.isTvAudio || activeStation.isYouTube ? 'MHz' : 'FM'} · ${liveTitle}`
-                  : activeStation.isYouTube
-                    ? `${activeStation.host} · ${activeStation.frequency} MHz · YT Audio`
-                    : activeStation.isTvAudio
-                      ? `${activeStation.city} · ${activeStation.frequency} MHz · TV Audio`
-                      : `${activeStation.city} · ${activeStation.frequency} FM`}
+                  ? `${activeStation.frequency} ${activeStation.isTvAudio ? 'MHz' : 'FM'} · ${liveTitle}`
+                  : activeStation.isTvAudio
+                    ? `${activeStation.city} · ${activeStation.frequency} MHz · TV Audio`
+                    : `${activeStation.city} · ${activeStation.frequency} FM`}
             </p>
-
-            {activeStation.playlistTrackLabel && !isStaticOnly && (
-              <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 truncate">
-                Playlist · {activeStation.playlistTrackLabel}
-              </p>
-            )}
 
             {/* Centered Symmetrical Waveform */}
             <div className="pt-1">

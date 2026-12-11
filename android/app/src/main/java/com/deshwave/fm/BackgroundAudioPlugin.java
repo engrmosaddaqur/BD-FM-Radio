@@ -63,8 +63,7 @@ public class BackgroundAudioPlugin extends Plugin {
                     boolean isPlaying,
                     boolean isBuffering,
                     String liveTitle,
-                    String errorMessage,
-                    boolean fallbackToWebYouTube
+                    String errorMessage
             ) {
                 runOnBridgeUi(() -> {
                     wakeWebView();
@@ -73,7 +72,6 @@ public class BackgroundAudioPlugin extends Plugin {
                     payload.put("isPlaying", isPlaying);
                     payload.put("isBuffering", isBuffering);
                     payload.put("liveTitle", liveTitle != null ? liveTitle : "");
-                    payload.put("fallbackToWebYouTube", fallbackToWebYouTube);
                     if (errorMessage != null) {
                         payload.put("errorMessage", errorMessage);
                     }
@@ -110,53 +108,6 @@ public class BackgroundAudioPlugin extends Plugin {
         intent.putExtra(RadioPlaybackService.EXTRA_AUTO_SKIP, Boolean.TRUE.equals(call.getBoolean("autoSkipOffline", true)));
 
         ContextCompat.startForegroundService(context, intent);
-        call.resolve();
-    }
-
-    @PluginMethod
-    public void playYouTubeNative(PluginCall call) {
-        Context context = getContext();
-        Intent intent = new Intent(context, RadioPlaybackService.class);
-        intent.setAction(RadioPlaybackService.ACTION_PLAY_YOUTUBE);
-        intent.putExtra(RadioPlaybackService.EXTRA_STATION_ID, call.getString("stationId", ""));
-        intent.putExtra(RadioPlaybackService.EXTRA_STATION_NAME, call.getString("stationName", "BD FM Radio"));
-        intent.putExtra(RadioPlaybackService.EXTRA_FREQUENCY, call.getString("frequency", "88.0 MHz"));
-        intent.putExtra(RadioPlaybackService.EXTRA_SHOW_TITLE, call.getString("showTitle", "YouTube Radio"));
-        intent.putExtra(RadioPlaybackService.EXTRA_STREAM_URL, call.getString("streamUrl", ""));
-        intent.putExtra(RadioPlaybackService.EXTRA_YOUTUBE_VIDEO_ID, call.getString("youtubeVideoId", ""));
-        intent.putExtra(RadioPlaybackService.EXTRA_IN_PLAYLIST, Boolean.TRUE.equals(call.getBoolean("inPlaylist", false)));
-
-        Double vol = call.getDouble("volume", 0.95);
-        intent.putExtra(RadioPlaybackService.EXTRA_VOLUME, vol != null ? vol.floatValue() : 0.95f);
-        intent.putExtra(RadioPlaybackService.EXTRA_IS_MUTED, Boolean.TRUE.equals(call.getBoolean("isMuted", false)));
-        intent.putExtra(RadioPlaybackService.EXTRA_EQ_PRESET, call.getString("eqPreset", "flat"));
-        intent.putExtra(RadioPlaybackService.EXTRA_LOUDNESS_BOOST, Boolean.TRUE.equals(call.getBoolean("loudnessBoost", true)));
-        intent.putExtra(RadioPlaybackService.EXTRA_AUTO_SKIP, Boolean.TRUE.equals(call.getBoolean("autoSkipOffline", true)));
-
-        ContextCompat.startForegroundService(context, intent);
-        call.resolve();
-    }
-
-    @PluginMethod
-    public void setYouTubePlaylist(PluginCall call) {
-        Context context = getContext();
-        String playlistJson = call.getString("playlistJson", "[]");
-        String repeat = call.getString("repeat", "all");
-        context.getSharedPreferences("BDFMRadioPrefs", Context.MODE_PRIVATE)
-                .edit()
-                .putString("ytPlaylistJson", playlistJson)
-                .putString("ytPlaylistRepeat", repeat)
-                .apply();
-        if (RadioPlaybackService.isSessionActive()) {
-            Intent intent = new Intent(context, RadioPlaybackService.class);
-            intent.setAction(RadioPlaybackService.ACTION_SET_YT_PLAYLIST);
-            intent.putExtra(RadioPlaybackService.EXTRA_PLAYLIST_JSON, playlistJson);
-            intent.putExtra(RadioPlaybackService.EXTRA_PLAYLIST_REPEAT, repeat);
-            try {
-                context.startService(intent);
-            } catch (Exception ignored) {
-            }
-        }
         call.resolve();
     }
 
@@ -242,9 +193,6 @@ public class BackgroundAudioPlugin extends Plugin {
         intent.putExtra(RadioPlaybackService.EXTRA_STREAM_URL, call.getString("streamUrl", ""));
         intent.putExtra(RadioPlaybackService.EXTRA_FALLBACK_URL, call.getString("fallbackStreamUrl", ""));
         intent.putExtra(RadioPlaybackService.EXTRA_IS_TV_AUDIO, Boolean.TRUE.equals(call.getBoolean("isTvAudio", false)));
-        intent.putExtra(RadioPlaybackService.EXTRA_IS_YOUTUBE, Boolean.TRUE.equals(call.getBoolean("isYouTube", false)));
-        intent.putExtra(RadioPlaybackService.EXTRA_YOUTUBE_VIDEO_ID, call.getString("youtubeVideoId", ""));
-        intent.putExtra(RadioPlaybackService.EXTRA_IN_PLAYLIST, Boolean.TRUE.equals(call.getBoolean("inPlaylist", false)));
         intent.putExtra(RadioPlaybackService.EXTRA_IS_PLAYING, isPlaying);
         intent.putExtra(RadioPlaybackService.EXTRA_IS_BUFFERING, isBuffering);
 

@@ -1,7 +1,7 @@
 import { APP_VERSION } from '../audio/fmEngine';
 import { Station } from '../types/radio';
 
-const REMOTE_CHANNELS_CACHE_KEY = 'deshwave_remote_channels_v5';
+const REMOTE_CHANNELS_CACHE_KEY = 'deshwave_remote_channels_v6';
 const REMOTE_CHANNELS_URL =
   'https://raw.githubusercontent.com/engrmosaddaqur/BD-FM-Radio/main/public/channels.json';
 const GITHUB_LATEST_RELEASE_API =
@@ -28,6 +28,15 @@ function normalizeStationList(base: Station[], remote: Station[]): Station[] {
   }
   for (const r of remote) {
     if (!r || typeof r.id !== 'string' || typeof r.streamUrl !== 'string') continue;
+    const raw = r as unknown as Record<string, unknown>;
+    if (
+      raw.isYouTube === true ||
+      raw.region === 'YouTube Radio' ||
+      r.id.startsWith('yt-') ||
+      /youtube\.com|youtu\.be/i.test(r.streamUrl)
+    ) {
+      continue;
+    }
     const prev = byId.get(r.id);
     if (prev) {
       byId.set(r.id, { ...prev, ...r });
@@ -44,10 +53,11 @@ export function loadCachedStations(baseStations: Station[]): Station[] {
     localStorage.removeItem('deshwave_remote_channels_v2');
     localStorage.removeItem('deshwave_remote_channels_v3');
     localStorage.removeItem('deshwave_remote_channels_v4');
+    localStorage.removeItem('deshwave_remote_channels_v5');
     const raw = localStorage.getItem(REMOTE_CHANNELS_CACHE_KEY);
     if (!raw) return baseStations;
     const parsed = JSON.parse(raw) as RemoteChannelsManifest;
-    if ((parsed?.version ?? 1) >= 5 && Array.isArray(parsed?.stations) && parsed.stations.length > 0) {
+    if ((parsed?.version ?? 1) >= 6 && Array.isArray(parsed?.stations) && parsed.stations.length > 0) {
       return normalizeStationList(baseStations, parsed.stations);
     }
   } catch {
@@ -72,7 +82,7 @@ export async function fetchRemoteChannelUpdates(
     }
     const manifest = (await res.json()) as RemoteChannelsManifest;
     if (
-      (manifest?.version ?? 1) < 5 ||
+      (manifest?.version ?? 1) < 6 ||
       !Array.isArray(manifest?.stations) ||
       manifest.stations.length === 0
     ) {
